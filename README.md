@@ -1,3 +1,5 @@
+> **Bloody Nym fork** — a Blood-language macOS front end (NymVPN home screen, server picker, ping, reputation, disconnect-reliability scoring and smart auto-selection) lives in [`bloody-nym/`](bloody-nym/README.md). Built with [Blood](https://blood-lang.org); drives the official signed `nym-vpnc` and the existing NymVPN daemon. See [screenshots and build instructions](bloody-nym/README.md).
+
 ![NymVPN](https://github.com/nymtech/Nym-brand-assets/blob/main/NymVPN%20(cover).png)
 
 NymVPN is the most private way to be online. Open-source, cross-platform VPN client written in Rust. NymVPN routes traffic through [Nym](https://nym.com)'s decentralized mixnet for metadata-level anonymity, or over multi-hop AmneziaWG (WireGuard) for low-latency, censorship-resistant tunneling. Unlike conventional VPNs, no single node can correlate who you are with what you do.
