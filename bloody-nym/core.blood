@@ -1,0 +1,765 @@
+/// Pure data, parsing and scoring for Bloody Nym.
+/// Mirrors the data the NymVPN macOS app shows, and adds ping, reputation and
+/// disconnect-reliability scoring.
+namespace bloody_nym
+
+pub const MODE_DVPN: u64 = 0
+pub const MODE_MIXNET: u64 = 1
+
+pub const ROLE_EXIT: u64 = 0
+pub const ROLE_ENTRY: u64 = 1
+
+pub const SCREEN_HOME: u64 = 0
+pub const SCREEN_SERVERS: u64 = 1
+pub const SCREEN_SETTINGS: u64 = 2
+pub const SCREEN_PROFILES: u64 = 3
+
+pub const ST_DISCONNECTED: u64 = 0
+pub const ST_CONNECTING: u64 = 1
+pub const ST_CONNECTED: u64 = 2
+pub const ST_DISCONNECTING: u64 = 3
+pub const ST_ERROR: u64 = 4
+pub const ST_OFFLINE: u64 = 5
+
+pub const PING_UNKNOWN: i64 = -2
+pub const PING_FAIL: i64 = -1
+
+pub const PRESET_CUSTOM: u64 = 0
+pub const PRESET_FASTEST: u64 = 1
+pub const PRESET_AUTO: u64 = 2
+pub const PRESET_ANONYMOUS: u64 = 3
+pub const PRESET_RANDOM: u64 = 4
+
+@derive(std.Json)
+pub struct GatewayStat {
+    pub id: str
+    pub connects: u64 = 0
+    pub drops: u64 = 0
+}
+
+@derive(std.Json)
+pub struct PingEntry {
+    pub id: str
+    pub ms: i64 = 0
+}
+
+@derive(std.Json)
+pub struct Persisted {
+    pub entry_id: str = ""
+    pub exit_id: str = ""
+    pub mode: u64 = 0
+    pub preset: u64 = 0
+    pub recommended_only: bool = true
+    pub auto_ping: bool = true
+    pub pings: Vec<PingEntry> = []
+    pub stats: Vec<GatewayStat> = []
+}
+
+pub struct Gateway {
+    pub id: str
+    pub name: str
+    pub location: str
+    pub city: str
+    pub country: str
+    pub tier: str
+    pub load: str
+    pub uptime: u64
+    pub ipv4: str
+    pub ipv6: str
+    pub build: str
+}
+
+pub struct Row {
+    pub g: Gateway
+    pub ping_ms: i64
+    pub connects: u64
+    pub drops: u64
+    pub rep: u64
+    pub rel: u64
+    pub ping_pts: u64
+    pub score: u64
+    pub recommended: bool
+}
+
+pub struct StatusInfo {
+    pub state: u64
+    pub raw: str
+    pub entry_id: str
+    pub exit_id: str
+    pub entry_endpoint: str
+    pub exit_endpoint: str
+    pub tunnel: str
+    pub error: str
+}
+
+pub struct CmdOut {
+    pub ok: bool
+    pub code: i64
+    pub stdout: str
+    pub stderr: str
+}
+
+@derive(Copy)
+struct Ranked {
+    ix: u64
+    ping_ms: i64
+    connects: u64
+    drops: u64
+    rep: u64
+    rel: u64
+    ping_pts: u64
+    score: u64
+    recommended: bool
+    ping_key: u64
+}
+
+fn split_second(s: str, sep: str) -> str {
+    let parts = s.split(sep)
+    if parts.len() < 2 { return "" }
+    parts[1].clone()
+}
+
+fn split_first(s: str, sep: str) -> str {
+    let parts = s.split(sep)
+    if parts.len() < 1 { return "" }
+    parts[0].clone()
+}
+
+pub fn strip_port(endpoint: str) -> str {
+    if endpoint.len() == 0 { return "" }
+    if endpoint.starts_with("[") {
+        let parts = endpoint.split("]")
+        if parts.len() >= 1 {
+            let p = parts[0].clone()
+            p.push("]")
+            return p
+        }
+        return endpoint.clone()
+    }
+    if !endpoint.contains(":") { return endpoint.clone() }
+    endpoint.split(":")[0].clone()
+}
+
+fn gateway_id_from_line(t: str) -> str {
+    if !t.contains(":") { return "" }
+    let rest = t.split(":")[1].trim().clone()
+    if rest.starts_with("gateway ") {
+        let p = rest.split("gateway ")
+        if p.len() >= 2 { return p[1].trim().clone() }
+    }
+    rest
+}
+
+pub fn parse_gateway_get(output: str) -> (str, str) {
+    let entry = ""
+    let exit = ""
+    for line in output.lines() {
+        let t = line.trim()
+        if t.starts_with("Entry:") {
+            entry = gateway_id_from_line(t)
+        }
+        if t.starts_with("Exit:") {
+            exit = gateway_id_from_line(t)
+        }
+    }
+    (entry, exit)
+}
+
+pub fn parse_two_hop(output: str) -> bool {
+    for line in output.lines() {
+        let t = line.trim()
+        if t.starts_with("Two-hop:") {
+            let v = t.split("Two-hop:")[1].trim().clone()
+            return v.starts_with("on")
+        }
+    }
+    false
+}
+
+fn parse_row(line: str) -> Option<Gateway> {
+    if !line.contains("|") { return .None }
+    let parts = line.split("|")
+    let n = parts.len()
+    if n < 7 { return .None }
+    let id = parts[0].trim().clone()
+    if id.len() < 20 { return .None }
+    if id.starts_with("ID") || id.starts_with("-") { return .None }
+    let perf_raw = parts[n - 4].trim().clone()
+    if !perf_raw.contains("load:") && !perf_raw.contains("uptime:") && perf_raw.len() == 0 {
+        return .None
+    }
+    let location = parts[n - 5].trim().clone()
+    let ipv4 = parts[n - 3].trim().clone()
+    let ipv6 = parts[n - 2].trim().clone()
+    let build = parts[n - 1].trim().clone()
+
+    let name = ""
+    let k: u64 = 1
+    while k < n - 5 {
+        if k > 1 { name.push("|") }
+        name.push(parts[k].trim())
+        k += 1
+    }
+
+    let tier = perf_raw.clone()
+    let load = "Low"
+    let uptime: u64 = 95
+    if perf_raw.contains("(") {
+        tier = split_first(perf_raw, " (").trim().clone()
+    } else {
+        tier = split_first(perf_raw, " ").trim().clone()
+    }
+    if perf_raw.contains("load: ") {
+        let lp = split_second(perf_raw, "load: ")
+        load = split_first(lp, ",").trim().clone()
+    }
+    if perf_raw.contains("uptime: ") {
+        let up = split_second(perf_raw, "uptime: ")
+        let digits = split_first(up, "%").trim().clone()
+        uptime = std.num.parse_u64(digits) ?? 95u64
+    }
+    if tier.len() == 0 { tier = "Offline" }
+
+    let city = location.clone()
+    let country = ""
+    if location.contains("[") {
+        city = split_first(location, "[").trim().clone()
+        let tail = split_second(location, "[")
+        country = split_first(tail, "]").trim().clone()
+    }
+    if city.contains(",") {
+        city = split_first(city, ",").trim().clone()
+    }
+
+    .Some(Gateway {
+        id: id.clone(),
+        name,
+        location: location.clone(),
+        city: city.clone(),
+        country: country.clone(),
+        tier: tier.clone(),
+        load: load.clone(),
+        uptime,
+        ipv4: ipv4.clone(),
+        ipv6: ipv6.clone(),
+        build: build.clone(),
+    })
+}
+
+pub fn parse_gateways(output: str) -> Vec<Gateway> {
+    let out = Vec.with_capacity<Gateway>(64)
+    for line in output.lines() {
+        if line.contains("|") {
+            let row = parse_row(line)
+            if row is .Some(g) { out.push(move g) }
+        }
+    }
+    out
+}
+
+pub fn parse_status(output: str) -> StatusInfo {
+    let info = StatusInfo {
+        state: ST_DISCONNECTED
+        raw: ""
+        entry_id: ""
+        exit_id: ""
+        entry_endpoint: ""
+        exit_endpoint: ""
+        tunnel: ""
+        error: ""
+    }
+    if !output.contains("State:") { return info }
+    let rest = split_second(output, "State:").trim().clone()
+    info.raw = rest.clone()
+    if rest.len() == 0 { return info }
+
+    if rest.starts_with("Connected") {
+        info.state = ST_CONNECTED
+    } else if rest.starts_with("Connecting") {
+        info.state = ST_CONNECTING
+    } else if rest.starts_with("Disconnecting") {
+        info.state = ST_DISCONNECTING
+    } else if rest.starts_with("Error") {
+        info.state = ST_ERROR
+    } else if rest.starts_with("Offline") {
+        info.state = ST_OFFLINE
+    } else {
+        info.state = ST_DISCONNECTED
+        return info
+    }
+
+    let sp = rest.split(" ")
+    if sp.len() >= 2 { info.tunnel = sp[1].trim().clone() }
+
+    if rest.contains("[") {
+        let b = rest.split("[")
+        let seen = 0u64
+        let bi: u64 = 1u64
+        while bi < b.len() {
+            let seg = split_first(b[bi], "]").trim().clone()
+            if !seg.contains(":") {
+                if seen == 0u64 {
+                    info.entry_id = seg
+                    seen = 1u64
+                } else if seen == 1u64 {
+                    info.exit_id = seg
+                    seen = 2u64
+                }
+            }
+            bi += 1u64
+        }
+    }
+    if rest.contains(" to ") {
+        let after_to = split_second(rest, " to ").trim().clone()
+        let tok = split_first(after_to, " ").trim().clone()
+        info.entry_endpoint = tok
+    }
+    if rest.contains(" → ") {
+        let after_arrow = split_second(rest, " → ").trim().clone()
+        let tok = split_first(after_arrow, " ").trim().clone()
+        info.exit_endpoint = tok
+    }
+    if info.state == ST_ERROR {
+        if rest.contains("Error state:") {
+            info.error = split_second(rest, "Error state:").trim().clone()
+        } else {
+            info.error = rest.clone()
+        }
+    }
+    info
+}
+
+pub fn tier_points(tier: str) -> u64 {
+    if tier == "High" { 70u64 }
+    else if tier == "Medium" { 45u64 }
+    else if tier == "Low" { 20u64 }
+    else { 0u64 }
+}
+
+pub fn load_points(load: str) -> u64 {
+    if load == "Low" { 10u64 }
+    else if load == "Medium" { 6u64 }
+    else if load == "High" { 2u64 }
+    else { 5u64 }
+}
+
+pub fn reputation_points(tier: str, load: str, uptime: u64) -> u64 {
+    let up = if uptime > 100u64 { 100u64 } else { uptime }
+    let s = tier_points(tier) + (up * 20u64) / 100u64 + load_points(load)
+    if s > 100u64 { 100u64 } else { s }
+}
+
+pub fn ping_points(ms: i64) -> u64 {
+    if ms == PING_UNKNOWN { return 30u64 }
+    if ms < 0 { return 0u64 }
+    let m = ms.to_u64()
+    if m <= 25u64 { 100u64 }
+    else if m <= 50u64 { 92u64 }
+    else if m <= 100u64 { 80u64 }
+    else if m <= 150u64 { 68u64 }
+    else if m <= 250u64 { 48u64 }
+    else if m <= 400u64 { 28u64 }
+    else { 10u64 }
+}
+
+pub fn reliability_points(connects: u64, drops: u64) -> u64 {
+    if connects == 0u64 && drops == 0u64 { return 100u64 }
+    let denom = connects + drops * 3u64
+    if denom == 0u64 { return 100u64 }
+    (connects * 100u64) / denom
+}
+
+pub fn quality_points(rep: u64, ping_pts: u64, rel: u64) -> u64 {
+    (rep * 60u64 + ping_pts * 25u64 + rel * 15u64) / 100u64
+}
+
+pub fn is_recommended(tier: str, load: str, uptime: u64, drops: u64, ping_ms: i64) -> bool {
+    if tier != "High" { return false }
+    if uptime < 99u64 { return false }
+    if load != "Low" { return false }
+    if drops > 0u64 { return false }
+    if ping_ms == PING_FAIL { return false }
+    if ping_ms >= 0i64 && ping_ms > 450i64 { return false }
+    true
+}
+
+fn stat_for(p: Persisted, id: str) -> (u64, u64) {
+    for st in p.stats {
+        if st.id == id { return (st.connects, st.drops) }
+    }
+    (0u64, 0u64)
+}
+
+fn ping_for(p: Persisted, id: str) -> i64 {
+    for pe in p.pings {
+        if pe.id == id { return pe.ms }
+    }
+    PING_UNKNOWN
+}
+
+fn cmp_ranked(a: Ranked, b: Ranked) -> Ordering {
+    if a.score > b.score { return .Less }
+    if a.score < b.score { return .Greater }
+    if a.rep > b.rep { return .Less }
+    if a.rep < b.rep { return .Greater }
+    if a.ping_key < b.ping_key { return .Less }
+    if a.ping_key > b.ping_key { return .Greater }
+    if a.ix < b.ix { return .Less }
+    if a.ix > b.ix { return .Greater }
+    .Equal
+}
+
+pub fn clone_gateway(g: Gateway) -> Gateway {
+    Gateway {
+        id: g.id.clone()
+        name: g.name.clone()
+        location: g.location.clone()
+        city: g.city.clone()
+        country: g.country.clone()
+        tier: g.tier.clone()
+        load: g.load.clone()
+        uptime: g.uptime
+        ipv4: g.ipv4.clone()
+        ipv6: g.ipv6.clone()
+        build: g.build.clone()
+    }
+}
+
+pub fn gateway_by_id(gws: Vec<Gateway>, id: str) -> Option<Gateway> {
+    for g in gws {
+        if g.id == id { return .Some(clone_gateway(g)) }
+    }
+    .None
+}
+
+pub fn build_rows(gws: Vec<Gateway>, p: Persisted) -> Vec<Row> {
+    let n = gws.len()
+    let ranked = Vec.with_capacity<Ranked>(n)
+    for i in 0..n {
+        let g = gws[i]
+        let (connects, drops) = stat_for(p, g.id)
+        let ping_ms = ping_for(p, g.id)
+        let rep = reputation_points(g.tier, g.load, g.uptime)
+        let rel = reliability_points(connects, drops)
+        let pp = ping_points(ping_ms)
+        let score = quality_points(rep, pp, rel)
+        let recommended = is_recommended(g.tier, g.load, g.uptime, drops, ping_ms)
+        let ping_key = if ping_ms >= 0i64 { ping_ms.to_u64() } else if ping_ms == PING_UNKNOWN { 900u64 } else { 9999u64 }
+        ranked.push(Ranked {
+            ix: i
+            ping_ms
+            connects
+            drops
+            rep
+            rel
+            ping_pts: pp
+            score
+            recommended
+            ping_key
+        })
+    }
+    ranked.sort_by(|a: Ranked, b: Ranked| -> Ordering { cmp_ranked(a, b) })
+    let rows = Vec.with_capacity<Row>(n)
+    for r in ranked {
+        let g = gws[r.ix]
+        rows.push(Row {
+            g: clone_gateway(g)
+            ping_ms: r.ping_ms
+            connects: r.connects
+            drops: r.drops
+            rep: r.rep
+            rel: r.rel
+            ping_pts: r.ping_pts
+            score: r.score
+            recommended: r.recommended
+        })
+    }
+    rows
+}
+
+pub fn ping_label(ms: i64) -> str {
+    if ms == PING_UNKNOWN { return "—" }
+    if ms < 0i64 { return "timeout" }
+    "${ms} ms"
+}
+
+pub fn score_label(score: u64) -> str {
+    "${score}"
+}
+
+pub fn reliability_label(connects: u64, drops: u64) -> str {
+    if connects == 0u64 && drops == 0u64 { return "new" }
+    if drops > 0u64 { return "${drops} drop${if drops == 1u64 { "" } else { "s" }}" }
+    "solid"
+}
+
+pub fn uptime_label(uptime: u64) -> str {
+    "${uptime}%"
+}
+
+pub fn preset_title(preset: u64) -> str {
+    match preset {
+        PRESET_FASTEST => "Fastest",
+        PRESET_AUTO => "Auto",
+        PRESET_ANONYMOUS => "Anonymous",
+        PRESET_RANDOM => "Random",
+        _ => "Custom",
+    }
+}
+
+pub fn preset_description(preset: u64) -> str {
+    match preset {
+        PRESET_FASTEST => "Closest, best performing servers",
+        PRESET_AUTO => "Best performing servers, different countries",
+        PRESET_ANONYMOUS => "Mixnet mode with high-reputation servers",
+        PRESET_RANDOM => "Different top servers every connection",
+        _ => "Your own picks",
+    }
+}
+
+pub fn mode_title(mode: u64) -> str {
+    if mode == MODE_MIXNET { "Mixnet" } else { "dVPN" }
+}
+
+pub fn mode_long(mode: u64) -> str {
+    if mode == MODE_MIXNET { "Mixnet · 5 hops" } else { "dVPN · 2-hop WireGuard" }
+}
+
+pub fn role_title(role: u64) -> str {
+    if role == ROLE_ENTRY { "Entry server" } else { "Exit server" }
+}
+
+pub fn gateway_kind(mode: u64, role: u64) -> str {
+    if mode == MODE_MIXNET {
+        if role == ROLE_ENTRY { "mixnet-entry" } else { "mixnet-exit" }
+    } else {
+        "wg"
+    }
+}
+
+pub fn clone_row(r: Row) -> Row {
+    Row {
+        g: clone_gateway(r.g)
+        ping_ms: r.ping_ms
+        connects: r.connects
+        drops: r.drops
+        rep: r.rep
+        rel: r.rel
+        ping_pts: r.ping_pts
+        score: r.score
+        recommended: r.recommended
+    }
+}
+
+pub fn pick_best_row(rows: Vec<Row>, exclude_id: str, need_other_country: bool, exclude_country: str) -> Option<Row> {
+    for r in rows {
+        if !r.recommended { continue }
+        if exclude_id.len() > 0 && r.g.id == exclude_id { continue }
+        if need_other_country && exclude_country.len() > 0 && r.g.country == exclude_country { continue }
+        return .Some(clone_row(r))
+    }
+    for r in rows {
+        if exclude_id.len() > 0 && r.g.id == exclude_id { continue }
+        if r.g.tier == "Offline" { continue }
+        return .Some(clone_row(r))
+    }
+    .None
+}
+
+pub fn pick_random_row(rows: Vec<Row>, seed: u64, exclude_id: str, exclude_country: str) -> Option<Row> {
+    let n = rows.len()
+    if n == 0u64 { return .None }
+    let start = seed % n
+    let i: u64 = 0u64
+    while i < n {
+        let idx = (start + i) % n
+        let r = rows[idx]
+        if r.recommended && r.g.id != exclude_id && (exclude_country.len() == 0 || r.g.country != exclude_country) {
+            return .Some(clone_row(r))
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < n {
+        let idx = (start + j) % n
+        let r = rows[idx]
+        if r.recommended && r.g.id != exclude_id {
+            return .Some(clone_row(r))
+        }
+        j += 1u64
+    }
+    .None
+}
+
+pub fn find_row_by_id(rows: Vec<Row>, id: str) -> Option<Row> {
+    for r in rows {
+        if r.g.id == id { return .Some(clone_row(r)) }
+    }
+    .None
+}
+
+pub fn count_recommended(rows: Vec<Row>) -> u64 {
+    let n: u64 = 0u64
+    for r in rows {
+        if r.recommended { n += 1u64 }
+    }
+    n
+}
+
+/// Adds a success or disconnect penalty to the persisted reliability ledger.
+pub fn bump_stat(mut p: Persisted, id: str, success: bool) {
+    if id.len() == 0 { return }
+    let i: u64 = 0u64
+    while i < p.stats.len() {
+        if p.stats[i].id == id {
+            if success { p.stats[i].connects += 1u64 } else { p.stats[i].drops += 1u64 }
+            return
+        }
+        i += 1u64
+    }
+    let connects: u64 = if success { 1u64 } else { 0u64 }
+    let drops: u64 = if success { 0u64 } else { 1u64 }
+    p.stats.push(GatewayStat { id: id.clone(), connects, drops })
+}
+
+pub fn set_ping(mut p: Persisted, id: str, ms: i64) {
+    if id.len() == 0 { return }
+    let i: u64 = 0u64
+    while i < p.pings.len() {
+        if p.pings[i].id == id {
+            p.pings[i].ms = ms
+            return
+        }
+        i += 1u64
+    }
+    p.pings.push(PingEntry { id: id.clone(), ms })
+}
+
+test "parses gateway row whose name contains a pipe" {
+    let line = " 27GwHdmXLULVieyXmxZ6v9DHzRJtTEjfode1dzbptEAK | 💥Petroff Staking |AM#8💥                | Yerevan [AM]                                   | High (load: Low, uptime: 99%)    | 88.218.95.154   |                        | 1.46.0"
+    let rows = parse_gateways(line)
+    assert rows.len() == 1u64
+    let g = rows[0]
+    assert g.id == "27GwHdmXLULVieyXmxZ6v9DHzRJtTEjfode1dzbptEAK"
+    assert g.name == "💥Petroff Staking|AM#8💥"
+    assert g.city == "Yerevan"
+    assert g.country == "AM"
+    assert g.tier == "High"
+    assert g.load == "Low"
+    assert g.uptime == 99u64
+    assert g.ipv4 == "88.218.95.154"
+    assert g.ipv6 == ""
+    assert g.build == "1.46.0"
+}
+
+test "ignores table header and separator lines" {
+    let out = "WireGuard gateways (617):\n ID | Name | Location | Performance | Exit IPv4 | Exit IPv6 | Build Version \n-----+------+\n"
+    assert parse_gateways(out).len() == 0u64
+}
+
+test "parses connected wg status with ids and endpoints" {
+    let s = parse_status("State: Connected wg to 141.227.186.52:51822 [2JAV] → 185.100.86.119:51822 [2cH2]")
+    assert s.state == ST_CONNECTED
+    assert s.tunnel == "wg"
+    assert s.entry_id == "2JAV"
+    assert s.exit_id == "2cH2"
+    assert s.entry_endpoint == "141.227.186.52:51822"
+    assert s.exit_endpoint == "185.100.86.119:51822"
+    assert strip_port(s.exit_endpoint) == "185.100.86.119"
+}
+
+test "parses disconnected, connecting, error and offline states" {
+    assert parse_status("State: Disconnected").state == ST_DISCONNECTED
+    let c = parse_status("State: Connecting wg to 1.2.3.4:51822 [E1] → 5.6.7.8:51822 [X1], connecting tunnel, try #1")
+    assert c.state == ST_CONNECTING
+    assert c.entry_id == "E1"
+    assert c.exit_id == "X1"
+    let e = parse_status("State: Error state: GatewayUnavailable")
+    assert e.state == ST_ERROR
+    assert e.error == "GatewayUnavailable"
+    assert parse_status("State: Offline, auto-connect once back online").state == ST_OFFLINE
+    assert parse_status("State: Disconnecting to reconnect").state == ST_DISCONNECTING
+}
+
+test "parses IPv6 bracketed endpoints without confusing them with gateway ids" {
+    let s = parse_status("State: Connected wg to [2001:db8::1]:51822 [ENTRY1] → [2001:db8::2]:51822 [EXIT1]")
+    assert s.state == ST_CONNECTED
+    assert s.entry_id == "ENTRY1"
+    assert s.exit_id == "EXIT1"
+    assert s.entry_endpoint == "[2001:db8::1]:51822"
+    assert s.exit_endpoint == "[2001:db8::2]:51822"
+    assert strip_port(s.exit_endpoint) == "[2001:db8::2]"
+}
+
+test "parses gateway selection and tunnel mode" {
+    let (e, x) = parse_gateway_get("Entry:            gateway 2JAV\nExit:             gateway 2cH2\nResidential exit: off\n")
+    assert e == "2JAV"
+    assert x == "2cH2"
+    assert parse_two_hop("IPv6: on\nTwo-hop: on\nNetstack: off\n")
+    assert !parse_two_hop("IPv6: on\nTwo-hop: off\n")
+}
+
+test "reputation ranking beats load and low uptime" {
+    let high = reputation_points("High", "Low", 99u64)
+    let medium = reputation_points("Medium", "Low", 98u64)
+    let low = reputation_points("Low", "High", 70u64)
+    assert high == 99u64
+    assert high > medium && medium > low
+}
+
+test "ping score decreases with latency and timeout gets zero" {
+    assert ping_points(12i64) == 100u64
+    assert ping_points(120i64) > ping_points(300i64)
+    assert ping_points(300i64) > ping_points(PING_FAIL)
+    assert ping_points(PING_FAIL) == 0u64
+    assert ping_points(PING_UNKNOWN) == 30u64
+}
+
+test "flaky gateway is penalised and excluded from recommended" {
+    assert reliability_points(10u64, 1u64) == 76u64
+    assert reliability_points(10u64, 5u64) == 40u64
+    assert !is_recommended("High", "Low", 99u64, 1u64, 120i64)
+    assert is_recommended("High", "Low", 99u64, 0u64, 120i64)
+    assert !is_recommended("Medium", "Low", 99u64, 0u64, 120i64)
+    assert !is_recommended("High", "Medium", 99u64, 0u64, 120i64)
+    assert !is_recommended("High", "Low", 90u64, 0u64, 120i64)
+    assert !is_recommended("High", "Low", 99u64, 0u64, PING_FAIL)
+}
+
+test "rows sort by composite score with ping and reliability" {
+    let g1 = Gateway { id: "a".clone(), name: "A".clone(), location: "X [SE]".clone(), city: "X".clone(), country: "SE".clone(), tier: "High".clone(), load: "Low".clone(), uptime: 99u64, ipv4: "1.1.1.1".clone(), ipv6: "".clone(), build: "1".clone() }
+    let g2 = Gateway { id: "b".clone(), name: "B".clone(), location: "Y [AU]".clone(), city: "Y".clone(), country: "AU".clone(), tier: "High".clone(), load: "Low".clone(), uptime: 99u64, ipv4: "2.2.2.2".clone(), ipv6: "".clone(), build: "1".clone() }
+    let gws = Vec.new<Gateway>()
+    gws.push(clone_gateway(g1))
+    gws.push(clone_gateway(g2))
+    let p = Persisted {}
+    let rows = build_rows(gws, p)
+    assert rows.len() == 2u64
+    assert rows[0].g.id == "a" || rows[0].g.id == "b"
+    let pings = Vec.new<PingEntry>()
+    pings.push(PingEntry { id: "a".clone(), ms: 20i64 })
+    pings.push(PingEntry { id: "b".clone(), ms: 300i64 })
+    let p2 = Persisted { pings }
+    let gws2 = Vec.new<Gateway>()
+    gws2.push(g1)
+    gws2.push(g2)
+    let rows2 = build_rows(gws2, p2)
+    assert rows2[0].g.id == "a"
+    assert rows2[0].score > rows2[1].score
+}
+
+test "persisted json round-trips" {
+    let stats = Vec.new<GatewayStat>()
+    stats.push(GatewayStat { id: "abc".clone(), connects: 4u64, drops: 1u64 })
+    let pings = Vec.new<PingEntry>()
+    pings.push(PingEntry { id: "abc".clone(), ms: 42i64 })
+    let p = Persisted { exit_id: "abc".clone(), mode: 1u64, recommended_only: false, stats, pings }
+    let enc = std.json.encode(p)
+    let dec = std.json.decode<Persisted>(enc)?
+    assert dec.exit_id == "abc"
+    assert dec.mode == 1u64
+    assert !dec.recommended_only
+    assert dec.stats.len() == 1u64
+    assert dec.stats[0].drops == 1u64
+    assert dec.pings[0].ms == 42i64
+}

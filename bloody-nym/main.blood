@@ -1,0 +1,826 @@
+/// Bloody Nym — a Blood port of the NymVPN macOS home screen and server picker,
+/// with latency, reputation and disconnect-reliability signals added.
+namespace bloody_nym
+
+fn rgb(r: u8, g: u8, b: u8) -> ui.Color { ui.Color.srgb(r, g, b, 1.0) }
+fn c_bg() -> ui.Color { rgb(9u8, 9u8, 9u8) }
+fn c_surface() -> ui.Color { rgb(29u8, 29u8, 31u8) }
+fn c_surface_alt() -> ui.Color { rgb(38u8, 38u8, 40u8) }
+fn c_surface_pressed() -> ui.Color { rgb(20u8, 20u8, 20u8) }
+fn c_pill() -> ui.Color { rgb(33u8, 31u8, 38u8) }
+fn c_border() -> ui.Color { rgb(58u8, 58u8, 60u8) }
+fn c_text1() -> ui.Color { rgb(255u8, 255u8, 255u8) }
+fn c_text2() -> ui.Color { rgb(174u8, 172u8, 177u8) }
+fn c_text3() -> ui.Color { rgb(139u8, 139u8, 144u8) }
+fn c_text4() -> ui.Color { rgb(108u8, 108u8, 111u8) }
+fn c_primary() -> ui.Color { rgb(91u8, 240u8, 160u8) }
+fn c_primary_hover() -> ui.Color { rgb(74u8, 216u8, 140u8) }
+fn c_primary_pressed() -> ui.Color { rgb(45u8, 231u8, 131u8) }
+fn c_success() -> ui.Color { rgb(40u8, 201u8, 108u8) }
+fn c_warning() -> ui.Color { rgb(255u8, 204u8, 51u8) }
+fn c_error() -> ui.Color { rgb(231u8, 62u8, 20u8) }
+fn c_setup() -> ui.Color { rgb(244u8, 185u8, 64u8) }
+fn c_blood() -> ui.Color { rgb(231u8, 62u8, 20u8) }
+fn c_black() -> ui.Color { rgb(11u8, 11u8, 11u8) }
+fn c_track() -> ui.Color { ui.Color.with_alpha(c_text1(), 0.15) }
+
+fn tier_badge(tier: str) -> str {
+    if tier == "High" { "HIGH" }
+    else if tier == "Medium" { "MEDIUM" }
+    else if tier == "Low" { "LOW" }
+    else { "OFFLINE" }
+}
+
+fn tier_tone(tier: str) -> ui.kit.BadgeTone {
+    if tier == "High" { .Ok }
+    else if tier == "Medium" { .Warn }
+    else if tier == "Low" { .Danger }
+    else { .Neutral }
+}
+
+fn tier_color(tier: str) -> ui.Color {
+    if tier == "High" { c_primary() }
+    else if tier == "Medium" { c_warning() }
+    else if tier == "Low" { c_error() }
+    else { c_text3() }
+}
+
+fn score_color(score: u64) -> ui.Color {
+    if score >= 85u64 { c_primary() }
+    else if score >= 70u64 { c_text1() }
+    else if score >= 55u64 { c_warning() }
+    else { c_text3() }
+}
+
+fn ping_color(ms: i64) -> ui.Color {
+    if ms == PING_UNKNOWN { c_text3() }
+    else if ms < 0i64 { c_error() }
+    else if ms <= 150i64 { c_primary() }
+    else if ms <= 300i64 { c_warning() }
+    else { c_error() }
+}
+
+fn reliability_color(connects: u64, drops: u64) -> ui.Color {
+    if drops > 0u64 { c_error() }
+    else if connects > 0u64 { c_primary() }
+    else { c_text2() }
+}
+
+fn signal_level(score: u64) -> u64 {
+    if score >= 88u64 { 4u64 }
+    else if score >= 75u64 { 3u64 }
+    else if score >= 60u64 { 2u64 }
+    else if score >= 35u64 { 1u64 }
+    else { 0u64 }
+}
+
+fn two_digits(n: u64) -> str {
+    let s = ""
+    if n < 10u64 { s.push("0") }
+    std.text.push_u64(mut s, n)
+    s
+}
+
+fn fmt_elapsed(since_ns: u64) -> str {
+    if since_ns == 0u64 { return "00:00:00" }
+    let now = std.perf.now_ns()
+    let secs = if now > since_ns { (now - since_ns) / 1_000_000_000u64 } else { 0u64 }
+    let h = secs / 3600u64
+    let m = (secs / 60u64) % 60u64
+    let s = secs % 60u64
+    "${two_digits(h)}:${two_digits(m)}:${two_digits(s)}"
+}
+
+fn icon_leaf(key: str, symbol: str, size: f32, color: ui.Color, mut v: ui.View<Msg>) {
+    v.icon(key, symbol, ui.Size { w: size, h: size }, ui.IconSpec { pt_size: size, weight: 1u8, tint: ui.IconTint.Color { color } })
+}
+
+fn toggle_row(key: str, label: str, on: bool, move msg: Msg, mut v: ui.View<Msg>) {
+    let row_st = v.style(ui.Style {
+        radius: 10.0
+        pad: ui.Insets { left: 4.0, right: 4.0, top: 6.0, bottom: 6.0, specified: true }
+        hover_bg: .Some(ui.Color.with_alpha(c_text1(), 0.04))
+        pressed_bg: .Some(ui.Color.with_alpha(c_text1(), 0.07))
+    })
+    let track_bg = if on { c_primary() } else { c_surface_alt() }
+    let just = if on { ui.Justify.End } else { ui.Justify.Start }
+    let track_st = v.style(ui.Style {
+        bg: .Some(track_bg)
+        radius: 13.0
+        corners: .Circle
+        pad: ui.Insets.all(3.0)
+    })
+    let knob_st = v.style(ui.Style {
+        bg: .Some(c_text1())
+        radius: 10.0
+        corners: .Circle
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, min_h: 40.0, align: .Center, style: row_st }) { mut v =>
+        v.on_click(move msg)
+        v.text("l", label, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(c_text1()) }))
+        v.space()
+        v.row("track", ui.Box { w: .Fixed(44.0), h: .Fixed(26.0), align: .Center, justify: just, style: track_st }) { mut v =>
+            v.rect("knob", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), style: knob_st })
+        }
+    }
+}
+
+fn check_chip(key: str, label: str, on: bool, move msg: Msg, mut v: ui.View<Msg>) {
+    let bg = if on { ui.Color.with_alpha(c_primary(), 0.16) } else { c_surface_alt() }
+    let hover = if on { ui.Color.with_alpha(c_primary(), 0.22) } else { c_surface_pressed() }
+    let fg = if on { c_primary() } else { c_text2() }
+    let bcol = if on { ui.Color.with_alpha(c_primary(), 0.5) } else { c_border() }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        radius: 16.0
+        border: .Some(bcol)
+        border_w: 1.0
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(32.0), gap: 6.0, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        icon_leaf("ok", if on { "checkmark.circle.fill" } else { "circle" }, 13.0, fg, mut v)
+        v.text("t", label, v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(fg) }))
+    }
+}
+
+fn icon_button(key: str, symbol: str, size: f32, color: ui.Color, move msg: Msg, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        radius: 10.0
+        bg: .None
+        hover_bg: .Some(ui.Color.with_alpha(c_text1(), 0.07))
+        pressed_bg: .Some(ui.Color.with_alpha(c_text1(), 0.12))
+    })
+    v.row(key, ui.Box { w: .Fixed(36.0), h: .Fixed(36.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        icon_leaf("ic", symbol, size, color, mut v)
+    }
+}
+
+fn signal_bars(score: u64, mut v: ui.View<Msg>) {
+    let level = signal_level(score)
+    let heights: [f32; 4] = [5.0, 8.0, 11.0, 14.0]
+    v.row("bars", ui.Box { w: .Fixed(18.0), h: .Fixed(16.0), gap: 2.0, align: .End, justify: .Start }) { mut v =>
+        for i in 0..4u64 {
+            let col = if i < level { c_primary() } else { rgb(58u8, 58u8, 60u8) }
+            v.rect("b${i}", ui.Box { w: .Fixed(3.0), h: .Fixed(heights[i]), style: v.style(ui.Style { bg: .Some(col), radius: 1.5 }) })
+        }
+    }
+}
+
+fn info_pill(key: str, label: str, value: str, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(c_pill())
+        radius: 12.0
+        pad: ui.Insets.xy(10.0, 4.0)
+        border: .Some(c_border())
+        border_w: 1.0
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(26.0), gap: 6.0, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.text("l", label, v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MEDIUM), color: .Some(c_text2()) }))
+        v.text("v", value, v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(c_text1()) }))
+    }
+}
+
+fn pill_button(key: str, label: str, value: str, value_color: ui.Color, move msg: Msg, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(c_pill())
+        hover_bg: .Some(c_surface_alt())
+        pressed_bg: .Some(c_surface_pressed())
+        radius: 12.0
+        pad: ui.Insets.xy(10.0, 4.0)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(26.0), gap: 6.0, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.text("l", label, v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MEDIUM), color: .Some(c_text2()) }))
+        v.text("v", value, v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(value_color) }))
+    }
+}
+
+fn big_button(key: str, label: str, bg: ui.Color, hover_bg: ui.Color, pressed_bg: ui.Color, fg: ui.Color, border: ui.Color, border_w: f32, disabled: bool, move msg: Msg, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover_bg)
+        pressed_bg: .Some(pressed_bg)
+        border: .Some(border)
+        border_w
+        radius: 100.0
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Fixed(56.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        if !disabled { v.on_click(move msg) }
+        v.text("label", label, v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(fg) }))
+    }
+}
+
+fn country_badge(code: str, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        corners: .Circle
+        radius: 13.0
+        bg: .Some(c_surface_alt())
+        border: .Some(c_border())
+        border_w: 1.0
+    })
+    v.col("cty", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        if code.len() == 0u64 {
+            icon_leaf("globe", "globe", 13.0, c_text3(), mut v)
+        } else {
+            v.text("cc", code, v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_BOLD), color: .Some(c_text1()) }))
+        }
+    }
+}
+
+fn arc_ring(key: str, diameter: f32, color: ui.Color, width: f32, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        corners: .Circle
+        radius: diameter * 0.5
+        border: .Some(color)
+        border_w: width
+    })
+    v.rect(key, ui.Box { w: .Fixed(diameter), h: .Fixed(diameter), style: st })
+}
+
+fn arc_label(s: State) -> str {
+    if s.conn == ST_CONNECTED {
+        if s.persisted.mode == MODE_MIXNET { "Mixnet protection" } else { "dVPN protection" }
+    } else if s.conn == ST_CONNECTING { "Connecting…" }
+    else if s.conn == ST_DISCONNECTING { "Disconnecting…" }
+    else if s.conn == ST_ERROR { "Connection failed" }
+    else if s.conn == ST_OFFLINE { "Not protected" }
+    else { "Not protected" }
+}
+
+fn arc_label_color(s: State) -> ui.Color {
+    if s.conn == ST_CONNECTED { c_primary() }
+    else if s.conn == ST_ERROR { c_error() }
+    else if s.conn == ST_CONNECTING { c_text2() }
+    else { c_text3() }
+}
+
+fn arc_sub_label(s: State) -> str {
+    if s.conn == ST_CONNECTED { "" }
+    else if s.conn == ST_CONNECTING { "Choosing best servers" }
+    else if s.conn == ST_DISCONNECTING { "Closing tunnel" }
+    else if s.conn == ST_ERROR { "Try another high-reputation server" }
+    else if s.conn == ST_OFFLINE { "No internet connection found" }
+    else { "Recommended servers avoid drops" }
+}
+
+fn arc_view(s: State, mut v: ui.View<Msg>) {
+    let primary = c_primary()
+    let track = c_track()
+    let setup = c_setup()
+    let err = c_error()
+    let c0 = if s.conn == ST_CONNECTED { primary } else if s.conn == ST_ERROR { err } else if s.conn == ST_CONNECTING { setup } else if s.conn == ST_DISCONNECTING { ui.Color.with_alpha(primary, 0.22) } else { track }
+    let c1 = if s.conn == ST_CONNECTED { primary } else if s.conn == ST_ERROR { err } else if s.conn == ST_CONNECTING { ui.Color.with_alpha(setup, 0.45) } else if s.conn == ST_DISCONNECTING { ui.Color.with_alpha(primary, 0.14) } else { track }
+    let c2 = if s.conn == ST_CONNECTED { primary } else if s.conn == ST_ERROR { err } else { track }
+
+    let sphere_border = if s.conn == ST_CONNECTED { primary } else if s.conn == ST_CONNECTING { setup } else if s.conn == ST_ERROR { err } else if s.conn == ST_DISCONNECTING { c_text3() } else { c_border() }
+    let halo_color = if s.conn == ST_CONNECTED { ui.Color.with_alpha(primary, 0.10) } else if s.conn == ST_ERROR { ui.Color.with_alpha(err, 0.10) } else { ui.Color.with_alpha(primary, 0.0) }
+
+    let icon_name = if s.conn == ST_CONNECTED { "checkmark.shield.fill" } else if s.conn == ST_CONNECTING { "arrow.triangle.2.circlepath" } else if s.conn == ST_ERROR { "exclamationmark.triangle.fill" } else if s.conn == ST_DISCONNECTING { "arrow.triangle.2.circlepath" } else { "shield.fill" }
+    let icon_color = if s.conn == ST_CONNECTED { primary } else if s.conn == ST_CONNECTING { setup } else if s.conn == ST_ERROR { err } else if s.conn == ST_DISCONNECTING { c_text3() } else { c_text3() }
+
+    v.col("arc_stage", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+        v.stack("rings", ui.Box { w: .Fixed(196.0), h: .Fixed(196.0) }) { mut v =>
+            v.col("w_outer", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                arc_ring("r_outer", 184.8, c0, 6.0, mut v)
+            }
+            v.col("w_mid", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                arc_ring("r_mid", 156.8, c1, 6.0, mut v)
+            }
+            v.col("w_inner", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                arc_ring("r_inner", 128.8, c2, 6.0, mut v)
+            }
+            v.col("w_halo", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.rect("halo", ui.Box { w: .Fixed(140.0), h: .Fixed(140.0), style: v.style(ui.Style { corners: .Circle, radius: 70.0, bg: .Some(halo_color) }) })
+            }
+            v.col("w_sphere", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                let sphere_st = v.style(ui.Style {
+                    corners: .Circle
+                    radius: 36.0
+                    bg: .Some(c_surface_alt())
+                    border: .Some(sphere_border)
+                    border_w: 1.5
+                })
+                v.col("sphere", ui.Box { w: .Fixed(72.0), h: .Fixed(72.0), align: .Center, justify: .Center, style: sphere_st }) { mut v =>
+                    icon_leaf("face", icon_name, 24.0, icon_color, mut v)
+                }
+            }
+        }
+        let label = arc_label(s)
+        v.text("status", label, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(arc_label_color(s)) }))
+        if s.conn == ST_CONNECTED {
+            v.text("timer", fmt_elapsed(s.connected_since), v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(primary) }))
+        } else {
+            let sub = arc_sub_label(s)
+            v.text("sub", sub, v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(c_text3()) }))
+        }
+    }
+}
+
+fn nav_home(s: State, mut v: ui.View<Msg>) {
+    let pad = ui.Insets { left: 10.0, right: 10.0, top: 0.0, bottom: 0.0, specified: true }
+    v.row("nav", ui.Box { w: .Fill, h: .Fixed(52.0), align: .Center, justify: .SpaceBetween, pad }) { mut v =>
+        icon_button("profiles", "slider.horizontal.3", 18.0, c_text2(), Msg.OpenProfiles, mut v)
+        v.row("logo", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+            icon_leaf("drop", "drop.fill", 13.0, c_blood(), mut v)
+            v.text("name", "Bloody Nym", v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(c_text1()) }))
+        }
+        icon_button("settings", "gearshape.fill", 17.0, c_text2(), Msg.OpenSettings, mut v)
+    }
+}
+
+fn nav_sub(title: str, mut v: ui.View<Msg>) {
+    let pad = ui.Insets { left: 10.0, right: 10.0, top: 0.0, bottom: 0.0, specified: true }
+    v.row("nav", ui.Box { w: .Fill, h: .Fixed(52.0), align: .Center, justify: .SpaceBetween, pad }) { mut v =>
+        icon_button("back", "chevron.left", 17.0, c_text1(), Msg.CloseScreen, mut v)
+        v.text("title", title, v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(c_text1()) }))
+        v.row("spacer", ui.Box { w: .Fixed(36.0), h: .Fixed(36.0) }) { mut v => }
+    }
+}
+
+fn speed_segment(key: str, label: str, icon_name: str, selected: bool, mode: u64, mut v: ui.View<Msg>) {
+    let tint = if selected { c_primary() } else { c_text2() }
+    let st = v.style(ui.Style {
+        radius: 10.0
+        bg: .None
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(44.0), gap: 6.0, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(Msg.SetMode { mode })
+        icon_leaf("ic", icon_name, 12.0, tint, mut v)
+        v.text("t", label, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(tint) }))
+    }
+}
+
+fn speed_mode_row(s: State, mut v: ui.View<Msg>) {
+    v.row("mode", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 4.0, align: .Center, justify: .Center }) { mut v =>
+        speed_segment("fast", "dVPN", "bolt.fill", s.persisted.mode == MODE_DVPN, MODE_DVPN, mut v)
+        speed_segment("mixnet", "Mixnet", "eye.slash.fill", s.persisted.mode == MODE_MIXNET, MODE_MIXNET, mut v)
+    }
+}
+
+fn drawer_server_row(key: str, name: str, city: str, country: str, tier: str, score: u64, ping: i64, drops: u64, uptime: u64, move msg: Msg, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        radius: 10.0
+        pad: ui.Insets { left: 4.0, right: 4.0, top: 6.0, bottom: 6.0, specified: true }
+        hover_bg: .Some(ui.Color.with_alpha(c_text1(), 0.05))
+        pressed_bg: .Some(ui.Color.with_alpha(c_text1(), 0.09))
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, min_h: 56.0, gap: 10.0, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        signal_bars(score, mut v)
+        country_badge(country, mut v)
+        v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Start }) { mut v =>
+            v.text_box("name", name, .Fill, .Fixed(19.0), v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(c_text1()) }))
+            let sub = "${city} [${country}] · score ${score} · ${ping_label(ping)}"
+            v.text_box("sub", sub, .Fill, .Fixed(16.0), v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(if drops > 0u64 { c_error() } else { c_text2() }) }))
+        }
+        v.col("right", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .End, justify: .Center }) { mut v =>
+            ui.kit.badge(mut v, "tier", tier_badge(tier), tier_tone(tier), .Dark)
+            if drops > 0u64 {
+                ui.kit.badge(mut v, "flaky", "FLAKY ×${drops}", .Danger, .Dark)
+            }
+        }
+        icon_leaf("chev", "chevron.right", 12.0, c_text3(), mut v)
+    }
+}
+
+fn empty_server_row(key: str, label: str, move msg: Msg, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        radius: 10.0
+        pad: ui.Insets { left: 6.0, right: 6.0, top: 10.0, bottom: 10.0, specified: true }
+        hover_bg: .Some(ui.Color.with_alpha(c_text1(), 0.05))
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, min_h: 56.0, gap: 10.0, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.text("t", label, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(c_text2()) }))
+        v.space()
+        icon_leaf("chev", "chevron.right", 12.0, c_text3(), mut v)
+    }
+}
+
+fn connect_button(s: State, mut v: ui.View<Msg>) {
+    let label = if s.conn == ST_CONNECTED { "Disconnect" }
+        else if s.conn == ST_CONNECTING { "Cancel" }
+        else if s.conn == ST_DISCONNECTING { "Disconnecting…" }
+        else if s.conn == ST_ERROR { "Try again" }
+        else if !s.vpnc_ok { "Engine unavailable" }
+        else { "Connect" }
+
+    let bg = if s.conn == ST_CONNECTED { ui.Color.with_alpha(c_text1(), 0.0) }
+        else if s.conn == ST_CONNECTING { ui.Color.with_alpha(c_error(), 0.0) }
+        else if s.conn == ST_DISCONNECTING { ui.Color.with_alpha(c_text1(), 0.0) }
+        else if !s.vpnc_ok { c_surface_alt() }
+        else { c_primary() }
+    let hover = if s.conn == ST_CONNECTED { ui.Color.with_alpha(c_text1(), 0.08) }
+        else if s.conn == ST_CONNECTING { ui.Color.with_alpha(c_error(), 0.10) }
+        else if s.conn == ST_DISCONNECTING { ui.Color.with_alpha(c_text1(), 0.0) }
+        else if !s.vpnc_ok { c_surface_alt() }
+        else { c_primary_hover() }
+    let pressed = if s.conn == ST_CONNECTED { ui.Color.with_alpha(c_text1(), 0.14) }
+        else if s.conn == ST_CONNECTING { ui.Color.with_alpha(c_error(), 0.18) }
+        else if s.conn == ST_DISCONNECTING { ui.Color.with_alpha(c_text1(), 0.0) }
+        else if !s.vpnc_ok { c_surface_alt() }
+        else { c_primary_pressed() }
+    let fg = if s.conn == ST_CONNECTED { c_text1() }
+        else if s.conn == ST_CONNECTING { c_error() }
+        else if s.conn == ST_DISCONNECTING { c_text3() }
+        else if !s.vpnc_ok { c_text3() }
+        else { c_black() }
+    let border = if s.conn == ST_CONNECTED { c_text2() }
+        else if s.conn == ST_CONNECTING { c_error() }
+        else if s.conn == ST_DISCONNECTING { c_border() }
+        else { ui.Color.with_alpha(c_text1(), 0.0) }
+    let bw = if s.conn == ST_CONNECTED || s.conn == ST_CONNECTING || s.conn == ST_DISCONNECTING { 1.0 } else { 0.0 }
+    let disabled = s.conn == ST_DISCONNECTING || (!s.vpnc_ok && s.conn != ST_CONNECTED && s.conn != ST_CONNECTING)
+
+    if s.conn == ST_CONNECTED {
+        big_button("connect", label, bg, hover, pressed, fg, border, bw, disabled, Msg.Disconnect, mut v)
+    } else if s.conn == ST_CONNECTING || s.conn == ST_DISCONNECTING {
+        big_button("connect", label, bg, hover, pressed, fg, border, bw, disabled, Msg.CancelConnect, mut v)
+    } else {
+        big_button("connect", label, bg, hover, pressed, fg, border, bw, disabled, Msg.Connect, mut v)
+    }
+}
+
+fn drawer(s: State, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(c_surface())
+        radius: 16.0
+        pad: ui.Insets { left: 12.0, right: 12.0, top: 8.0, bottom: 12.0, specified: true }
+    })
+    v.col("drawer", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: st }) { mut v =>
+        v.row("handle_row", ui.Box { w: .Fill, h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+            let hs = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(c_text2(), 0.4)), radius: 2.0 })
+            v.col("handle", ui.Box { w: .Fixed(32.0), h: .Fixed(4.0), style: hs }) { mut v =>
+                v.on_click(Msg.ToggleExpanded)
+            }
+        }
+        let label_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MEDIUM), color: .Some(c_text2()) })
+        if s.expanded {
+            v.text("entry_label", "Entry server", label_st)
+            if s.home_entry_name.len() > 0u64 {
+                drawer_server_row("entry", s.home_entry_name, s.home_entry_city, s.home_entry_country, s.home_entry_tier, s.home_entry_score, s.home_entry_ping, s.home_entry_drops, s.home_entry_uptime, Msg.OpenServers { role: ROLE_ENTRY }, mut v)
+            } else {
+                empty_server_row("entry", "Choose entry server", Msg.OpenServers { role: ROLE_ENTRY }, mut v)
+            }
+            v.spacer("gap1", .Fill, .Fixed(6.0))
+            v.text("exit_label", "Exit server", label_st)
+        }
+        if s.home_exit_name.len() > 0u64 {
+            drawer_server_row("exit", s.home_exit_name, s.home_exit_city, s.home_exit_country, s.home_exit_tier, s.home_exit_score, s.home_exit_ping, s.home_exit_drops, s.home_exit_uptime, Msg.OpenServers { role: ROLE_EXIT }, mut v)
+        } else {
+            empty_server_row("exit", "Choose exit server", Msg.OpenServers { role: ROLE_EXIT }, mut v)
+        }
+        v.spacer("gap2", .Fill, .Fixed(12.0))
+        connect_button(s, mut v)
+        if s.toast.len() > 0u64 {
+            let tc = if s.toast_kind == 1u64 { c_error() } else if s.toast_kind == 2u64 { c_primary() } else { c_text2() }
+            v.spacer("gap3", .Fill, .Fixed(7.0))
+            v.text("toast", s.toast, v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(tc) }))
+        }
+    }
+}
+
+fn home_view(s: State, mut v: ui.View<Msg>) {
+    v.col("home", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        v.col("arc_area", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .Center, pad: ui.Insets { left: 15.0, right: 15.0, top: 4.0, bottom: 4.0, specified: true } }) { mut v =>
+            if s.conn == ST_CONNECTED && s.exit_ip.len() > 0u64 {
+                info_pill("exitip", "Exit IP", s.exit_ip, mut v)
+            }
+            if !s.vpnc_ok {
+                let card_st = v.style(ui.Style { bg: .Some(c_surface()), radius: 14.0, pad: ui.Insets.all(16.0), border: .Some(c_border()), border_w: 1.0 })
+                v.col("engine_missing", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+                    v.text("t", "nym-vpnc engine not found", v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(c_text1()) }))
+                    v.text("h", "Install the official nym-vpnc 2026.18.0 pkg, or place the binary at /Applications/Bloody Nym.app/Contents/Resources/nym-vpnc.", v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(c_text2()) }))
+                }
+            } else {
+                arc_view(s, mut v)
+            }
+        }
+        v.row("pills", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+            pill_button("p_ping", "Ping", ping_label(s.home_exit_ping), ping_color(s.home_exit_ping), Msg.OpenServers { role: ROLE_EXIT }, mut v)
+            let rep_value = if s.home_exit_tier.len() > 0u64 { "${s.home_exit_tier} ${s.home_exit_uptime}%" } else { "—" }
+            pill_button("p_rep", "Rep", rep_value, tier_color(s.home_exit_tier), Msg.OpenServers { role: ROLE_EXIT }, mut v)
+            pill_button("p_rel", "Reliability", reliability_label(s.home_exit_connects, s.home_exit_drops), reliability_color(s.home_exit_connects, s.home_exit_drops), Msg.OpenServers { role: ROLE_EXIT }, mut v)
+        }
+        v.row("mode_wrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 15.0, right: 15.0, top: 8.0, bottom: 0.0, specified: true } }) { mut v =>
+            speed_mode_row(s, mut v)
+        }
+        v.col("drawer_wrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 15.0, right: 15.0, top: 8.0, bottom: 15.0, specified: true } }) { mut v =>
+            drawer(s, mut v)
+        }
+    }
+}
+
+fn auto_row(s: State, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(c_surface())
+        hover_bg: .Some(c_surface_alt())
+        pressed_bg: .Some(c_surface_pressed())
+        radius: 12.0
+        border: .Some(ui.Color.with_alpha(c_primary(), 0.45))
+        border_w: 1.0
+        pad: ui.Insets { left: 10.0, right: 10.0, top: 10.0, bottom: 10.0, specified: true }
+    })
+    let sub = if s.role == ROLE_ENTRY {
+        if s.home_entry_name.len() > 0u64 { "Currently ${s.home_entry_name} · score ${s.home_entry_score}" } else { "Best Bloody-score entry server" }
+    } else {
+        if s.home_exit_name.len() > 0u64 { "Currently ${s.home_exit_name} · score ${s.home_exit_score}" } else { "Best Bloody-score exit server" }
+    }
+    v.row("auto", ui.Box { w: .Fill, h: .Hug, min_h: 60.0, gap: 10.0, align: .Center, style: st }) { mut v =>
+        v.on_click(Msg.ChooseAuto)
+        icon_leaf("spark", "sparkles", 18.0, c_primary(), mut v)
+        v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text("t", "Auto — best Bloody score", v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(c_text1()) }))
+            v.text("s", sub, v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(c_text2()) }))
+        }
+        icon_leaf("chev", "chevron.right", 12.0, c_text3(), mut v)
+    }
+}
+
+fn server_list_row(s: State, ix: u64, rank_pos: u64, mut v: ui.View<Msg>) {
+    let rid = s.rows[ix].g.id.clone()
+    let is_selected = if s.role == ROLE_ENTRY { s.persisted.entry_id == rid } else { s.persisted.exit_id == rid }
+    let is_top = rank_pos < 3u64 && s.rows[ix].recommended
+    let border_col = if is_selected { c_primary() } else { c_border() }
+    let bw = if is_selected { 1.5 } else { 1.0 }
+    let st = v.style(ui.Style {
+        bg: .Some(c_surface())
+        hover_bg: .Some(c_surface_alt())
+        pressed_bg: .Some(c_surface_pressed())
+        radius: 12.0
+        border: .Some(border_col)
+        border_w: bw
+        pad: ui.Insets { left: 10.0, right: 10.0, top: 8.0, bottom: 8.0, specified: true }
+    })
+    v.row_ix(rank_pos, ui.Box { w: .Fill, h: .Hug, min_h: 62.0, gap: 10.0, align: .Center, style: st }) { mut v =>
+        v.on_click(Msg.ChooseRow { ix })
+        v.col("score", ui.Box { w: .Fixed(42.0), h: .Hug, gap: 0.0, align: .Start, justify: .Center }) { mut v =>
+            let sc = s.rows[ix].score
+            v.text("n", "${sc}", v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(score_color(sc)) }))
+            v.text("l", "SCORE", v.style(ui.Style { font: ui.Font.sized(8.5, ui.FACE_MEDIUM), color: .Some(c_text3()) }))
+        }
+        v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Start }) { mut v =>
+            v.text_box("name", s.rows[ix].g.name, .Fill, .Fixed(19.0), v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(c_text1()) }))
+            let line2 = "${s.rows[ix].g.city} [${s.rows[ix].g.country}] · ${s.rows[ix].g.uptime}% up · load ${s.rows[ix].g.load}"
+            v.text_box("line2", line2, .Fill, .Fixed(16.0), v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(c_text2()) }))
+            let line3 = if s.rows[ix].drops > 0u64 {
+                "${s.rows[ix].drops} drop${if s.rows[ix].drops == 1u64 { "" } else { "s" }} in your sessions"
+            } else if s.rows[ix].connects > 0u64 {
+                "stable · ${s.rows[ix].connects} successful session${if s.rows[ix].connects == 1u64 { "" } else { "s" }}"
+            } else {
+                "no local history yet"
+            }
+            let l3_col = if s.rows[ix].drops > 0u64 { c_error() } else if s.rows[ix].connects > 0u64 { c_primary() } else { c_text3() }
+            v.text_box("line3", line3, .Fill, .Fixed(15.0), v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(l3_col) }))
+        }
+        v.col("right", ui.Box { w: .Fixed(78.0), h: .Hug, gap: 3.0, align: .End, justify: .Center }) { mut v =>
+            v.text("ping", ping_label(s.rows[ix].ping_ms), v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(ping_color(s.rows[ix].ping_ms)) }))
+            ui.kit.badge(mut v, "tier", tier_badge(s.rows[ix].g.tier), tier_tone(s.rows[ix].g.tier), .Dark)
+            if s.rows[ix].drops > 0u64 {
+                ui.kit.badge(mut v, "flaky", "FLAKY ×${s.rows[ix].drops}", .Danger, .Dark)
+            } else if is_top {
+                ui.kit.badge(mut v, "top", "TOP PICK", .Ok, .Dark)
+            }
+        }
+    }
+}
+
+fn servers_view(s: State, mut v: ui.View<Msg>) {
+    v.col("servers", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        nav_sub(role_title(s.role), mut v)
+        v.row("role_wrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 15.0, right: 15.0, top: 2.0, bottom: 4.0, specified: true } }) { mut v =>
+            ui.kit.segments(mut v, "role", ["Exit", "Entry"], s.role, 220.0, .Dark, |i: u64| -> Msg { Msg.SetRole { role: i } })
+        }
+        v.col("head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets { left: 15.0, right: 15.0, top: 4.0, bottom: 6.0, specified: true } }) { mut v =>
+            let fld_st = v.style(ui.Style {
+                bg: .Some(c_surface_alt())
+                radius: 10.0
+                border: .Some(c_border())
+                border_w: 1.0
+                pad: ui.Insets.xy(12.0, 6.0)
+                color: .Some(c_text1())
+                font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+            })
+            v.field("search", "Search name, city or country", s.query, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: fld_st }, |move text| Msg.SetQuery { text: move text })
+            v.row("filters", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                check_chip("rec", "Recommended only", s.persisted.recommended_only, Msg.ToggleRecommended, mut v)
+                v.space()
+                ui.kit.button(mut v, "pingbtn", "Ping top 12", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 8.0 }, .Dark, Msg.PingTop)
+            }
+            let count_line = if s.visible_total > s.visible.len() {
+                "Showing ${s.visible.len()} of ${s.visible_total} matching · sorted by Bloody score"
+            } else {
+                "${s.visible_total} servers · sorted by Bloody score"
+            }
+            v.text("count", count_line, v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(c_text3()) }))
+            if s.conn != ST_DISCONNECTED {
+                v.text("ping_note", "Latency probes run when disconnected (ping shows last known value).", v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(c_text3()) }))
+            }
+        }
+        v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets { left: 15.0, right: 15.0, top: 2.0, bottom: 15.0, specified: true } }) { mut v =>
+            auto_row(s, mut v)
+            if s.visible.len() == 0u64 {
+                v.col("empty", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.all(22.0), align: .Center }) { mut v =>
+                    v.text("t", "No servers match", v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(c_text1()) }))
+                    v.text("h", "Turn off Recommended only or clear the search.", v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(c_text2()) }))
+                }
+            } else {
+                for j in 0..s.visible.len() {
+                    let ix = s.visible[j]
+                    server_list_row(s, ix, j, mut v)
+                }
+            }
+        }
+    }
+}
+
+fn section_heading(text: str, mut v: ui.View<Msg>) {
+    v.text("h", text, v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(c_text3()) }))
+}
+
+fn settings_view(s: State, mut v: ui.View<Msg>) {
+    v.col("settings", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        nav_sub("Settings", mut v)
+        v.scroll("settings_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets { left: 15.0, right: 15.0, top: 6.0, bottom: 20.0, specified: true } }) { mut v =>
+            section_heading("CONNECTION", mut v)
+            let card_st = v.style(ui.Style { bg: .Some(c_surface()), radius: 14.0, pad: ui.Insets.all(12.0) })
+            v.col("conn_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+                ui.kit.segments(mut v, "smode", ["dVPN", "Mixnet"], s.persisted.mode, 280.0, .Dark, |i: u64| -> Msg { Msg.SetMode { mode: i } })
+                v.text("modedesc", "dVPN is 2-hop WireGuard (fast). Mixnet is 5-hop anonymous routing.", v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(c_text2()) }))
+                let row_st = v.style(ui.Style { radius: 8.0, pad: ui.Insets { left: 4.0, right: 4.0, top: 6.0, bottom: 6.0, specified: true }, hover_bg: .Some(ui.Color.with_alpha(c_text1(), 0.05)) })
+                v.row("prof", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: row_st }) { mut v =>
+                    v.on_click(Msg.OpenProfiles)
+                    v.text("l", "Current profile", v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(c_text2()) }))
+                    v.space()
+                    v.text("v", preset_title(s.persisted.preset), v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(c_text1()) }))
+                    icon_leaf("chev", "chevron.right", 12.0, c_text3(), mut v)
+                }
+            }
+
+            section_heading("SERVER QUALITY — BLOODY SCORE (NEW)", mut v)
+            v.col("quality_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+                toggle_row("rec", "Recommended servers only", s.persisted.recommended_only, Msg.ToggleRecommended, mut v)
+                v.text("recdesc", "High performance, 99%+ uptime, Low load, no drops in your sessions, ping ≤ 450 ms.", v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(c_text2()) }))
+                ui.kit.divider_h(mut v, "dq1", .Dark)
+                toggle_row("autoping", "Auto-ping top servers", s.persisted.auto_ping, Msg.ToggleAutoPing, mut v)
+                v.text("pingdesc", "Measures TCP latency to the top 10–12 servers when disconnected; saved for the session list.", v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(c_text2()) }))
+                ui.kit.divider_h(mut v, "dq2", .Dark)
+                let tracked = s.persisted.stats.len()
+                let total_drops = 0u64
+                for st in s.persisted.stats { total_drops += st.drops }
+                let ledger = "Reliability ledger: ${tracked} tracked servers, ${total_drops} drops recorded."
+                v.text("ledger", ledger, v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(if total_drops > 0u64 { c_error() } else { c_text2() }) }))
+                let formula = "Bloody score = 60% reputation (performance, uptime, load) + 25% latency + 15% your disconnect history. Each drop counts 3× against a success."
+                v.text("formula", formula, v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(c_text2()) }))
+                ui.kit.button(mut v, "reset", "Reset reliability history", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 8.0, fill: true }, .Dark, Msg.ResetStats)
+            }
+
+            section_heading("DAEMON & DATA", mut v)
+            v.col("daemon_card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+                v.row("dv", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("l", "NymVPN daemon", v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c_text2()) }))
+                    v.space()
+                    let dv = if s.daemon_version.len() > 0u64 { s.daemon_version } else { "unknown" }
+                    v.text("v", dv, v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(c_text1()) }))
+                }
+                v.row("src", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("l", "Server directory", v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c_text2()) }))
+                    v.space()
+                    v.text("v", "live · via nym-vpnc", v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(c_text1()) }))
+                }
+                v.row("cli", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.text("l", "Engine", v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c_text2()) }))
+                    v.space()
+                    let engine = if s.vpnc_ok { "nym-vpnc (signed)" } else { "missing" }
+                    let engine_col = if s.vpnc_ok { c_primary() } else { c_error() }
+                    v.text("v", engine, v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(engine_col) }))
+                }
+                let path_line = if s.vpnc.len() > 0u64 { "Binary: ${s.vpnc}" } else { "Binary: not found — install nym-vpnc-2026.18.0.pkg" }
+                v.text_box("path", path_line, .Fill, .Fixed(16.0), v.style(ui.Style { font: ui.Font.sized(9.0, ui.FACE_MONO), color: .Some(c_text3()) }))
+                ui.kit.button(mut v, "reload", "Reload server directory", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 8.0, fill: true }, .Dark, Msg.ReloadData)
+            }
+
+            section_heading("ABOUT BLOODY NYM", mut v)
+            v.col("about_card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+                let about = "A fork of nymtech/nym-vpn-client. The home screen, server picker and scoring are written in Blood (blood-lang.org). Uses the official signed nym-vpnc CLI and the installed NymVPN daemon; no Nym code is modified."
+                v.text("about", about, v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(c_text2()) }))
+                let about2 = "New in Bloody Nym: live TCP ping per server, High/Medium/Low reputation with uptime and load, local disconnect tracking, Recommended filter, Top Picks and smart Auto selection."
+                v.text("about2", about2, v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(c_text2()) }))
+            }
+        }
+    }
+}
+
+fn preset_icon(id: u64) -> str {
+    if id == PRESET_FASTEST { "bolt.fill" }
+    else if id == PRESET_AUTO { "checkmark.shield.fill" }
+    else if id == PRESET_ANONYMOUS { "eye.slash.fill" }
+    else { "shuffle" }
+}
+
+fn profiles_view(s: State, mut v: ui.View<Msg>) {
+    v.col("profiles", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        nav_sub("Profiles", mut v)
+        v.scroll("profiles_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets { left: 15.0, right: 15.0, top: 6.0, bottom: 20.0, specified: true } }) { mut v =>
+            v.text("intro", "Profiles are connection templates you can use to connect quickly with the best type of server configuration for you.", v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c_text2()) }))
+            for id in 1..=4u64 {
+                let selected = s.persisted.preset == id
+                let bcol = if selected { c_primary() } else { c_border() }
+                let bw = if selected { 1.5 } else { 1.0 }
+                let st = v.style(ui.Style {
+                    bg: .Some(c_surface())
+                    hover_bg: .Some(c_surface_alt())
+                    pressed_bg: .Some(c_surface_pressed())
+                    radius: 14.0
+                    border: .Some(bcol)
+                    border_w: bw
+                    pad: ui.Insets.all(12.0)
+                })
+                v.row_ix(id, ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: st }) { mut v =>
+                    v.on_click(Msg.ApplyPreset { id })
+                    let ic_bg = v.style(ui.Style { corners: .Circle, radius: 19.0, bg: .Some(c_surface_alt()), border: .Some(c_border()), border_w: 1.0 })
+                    v.col("ic", ui.Box { w: .Fixed(38.0), h: .Fixed(38.0), align: .Center, justify: .Center, style: ic_bg }) { mut v =>
+                        icon_leaf("i", preset_icon(id), 15.0, if selected { c_primary() } else { c_text2() }, mut v)
+                    }
+                    v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        v.text("t", preset_title(id), v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(c_text1()) }))
+                        v.text("d", preset_description(id), v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(c_text2()) }))
+                    }
+                    if selected {
+                        icon_leaf("ok", "checkmark.circle.fill", 18.0, c_primary(), mut v)
+                    } else {
+                        icon_leaf("chev", "chevron.right", 12.0, c_text3(), mut v)
+                    }
+                }
+            }
+            v.text("pick_note", "Picking a profile applies its routing mode and chooses the highest Bloody-score servers. You can still override entry or exit per session.", v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(c_text3()) }))
+        }
+    }
+}
+
+fn draw(_w: WinId, s: State, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style { bg: .Some(c_bg()) })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root_st }) { mut v =>
+        if s.screen == SCREEN_SERVERS {
+            servers_view(s, mut v)
+        } else if s.screen == SCREEN_SETTINGS {
+            settings_view(s, mut v)
+        } else if s.screen == SCREEN_PROFILES {
+            profiles_view(s, mut v)
+        } else {
+            nav_home(s, mut v)
+            home_view(s, mut v)
+        }
+    }
+}
+
+fn shell(_s: State, mut sh: ui.app.Shell<WinId, Msg>) {
+    sh.window(.Main, "Bloody Nym", 420.0, 800.0)
+    sh.on_close(.Quit)
+    sh.on_quit(.Quit)
+    sh.every("tick", std.time.millis(1000), .Tick)
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks } {
+        let r = ui.app.Runner.open<WinId, Msg>()
+        defer r.close()
+        let state = init_state()
+        let start_screen = std.sys.Env.var("BLOODY_NYM_SCREEN") ?? ""
+        if start_screen == "servers" {
+            state.screen = SCREEN_SERVERS
+            state.role = ROLE_EXIT
+            rebuild_rows(mut state)
+            refresh_visible(mut state)
+        } else if start_screen == "entry" {
+            state.screen = SCREEN_SERVERS
+            state.role = ROLE_ENTRY
+            rebuild_rows(mut state)
+            refresh_visible(mut state)
+        } else if start_screen == "settings" {
+            state.screen = SCREEN_SETTINGS
+        } else if start_screen == "profiles" {
+            state.screen = SCREEN_PROFILES
+        } else if start_screen == "expanded" {
+            state.expanded = true
+        }
+        let shot_path = std.sys.Env.var("BLOODY_NYM_SHOT") ?? ""
+        let shot_delay_raw = std.sys.Env.var("BLOODY_NYM_SHOT_DELAY_MS") ?? ""
+        let shot_delay_ms = if shot_delay_raw.len() > 0u64 { std.num.parse_u64(shot_delay_raw) ?? 1800u64 } else { 1800u64 }
+        let shot_at = if shot_path.len() > 0u64 { std.perf.now_ns() + shot_delay_ms * 1_000_000u64 } else { 0u64 }
+        let shot_taken = false
+        while r.next(mut state, shell, draw, |mut st, move msg, mut cmds| {
+            if apply_message(mut st, move msg) { cmds.quit() }
+        }) {
+            if shot_path.len() > 0u64 && !shot_taken && std.perf.now_ns() >= shot_at {
+                let _ = r.with_window(.Main, |mut sh| { let _ = sh.screenshot(shot_path) })
+                shot_taken = true
+                r.request_quit()
+            }
+        }
+        0u8
+    }
+}

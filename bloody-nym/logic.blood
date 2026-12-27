@@ -1,0 +1,1004 @@
+/// State, nym-vpnc bridge, latency probes, persistence and state transitions.
+namespace bloody_nym
+
+@derive(Copy, Eq, Show)
+pub enum WinId { Main }
+
+pub enum Msg {
+    Tick
+    Quit
+    Connect
+    Disconnect
+    CancelConnect
+    ToggleExpanded
+    SetMode { mode: u64 }
+    OpenServers { role: u64 }
+    SetRole { role: u64 }
+    CloseScreen
+    ChooseRow { ix: u64 }
+    ChooseAuto
+    PingTop
+    ToggleRecommended
+    ToggleAutoPing
+    OpenSettings
+    OpenProfiles
+    ApplyPreset { id: u64 }
+    ResetStats
+    ReloadData
+    SetQuery { text: str }
+}
+
+const MAX_VISIBLE_ROWS: u64 = 120u64
+const PING_PORTS_COUNT: u64 = 4u64
+const PING_TIMEOUT_NS: i64 = 650_000_000i64
+
+pub struct State {
+    vpnc: str = ""
+    vpnc_ok: bool = false
+    daemon_version: str = ""
+    persisted: Persisted = Persisted {}
+    raw_wg: Vec<Gateway> = []
+    raw_entry: Vec<Gateway> = []
+    raw_exit: Vec<Gateway> = []
+    rows: Vec<Row> = []
+    visible: Vec<u64> = []
+    visible_total: u64 = 0u64
+    role: u64 = 0u64
+    screen: u64 = 0u64
+    expanded: bool = false
+    query: str = ""
+    conn: u64 = 0u64
+    status_raw: str = ""
+    active_entry_id: str = ""
+    active_exit_id: str = ""
+    pending_entry_id: str = ""
+    pending_exit_id: str = ""
+    exit_ip: str = ""
+    error_text: str = ""
+    connected_since: u64 = 0u64
+    user_disconnecting: bool = false
+    disconnect_requested: bool = false
+    toast: str = ""
+    toast_kind: u64 = 0u64
+    toast_until: u64 = 0u64
+    tick_count: u64 = 0u64
+    pinged_this_session: bool = false
+    home_entry_id: str = ""
+    home_entry_name: str = ""
+    home_entry_city: str = ""
+    home_entry_country: str = ""
+    home_entry_tier: str = ""
+    home_entry_uptime: u64 = 0u64
+    home_entry_score: u64 = 0u64
+    home_entry_ping: i64 = PING_UNKNOWN
+    home_entry_drops: u64 = 0u64
+    home_entry_connects: u64 = 0u64
+    home_entry_recommended: bool = false
+    home_exit_id: str = ""
+    home_exit_name: str = ""
+    home_exit_city: str = ""
+    home_exit_country: str = ""
+    home_exit_tier: str = ""
+    home_exit_uptime: u64 = 0u64
+    home_exit_score: u64 = 0u64
+    home_exit_ping: i64 = PING_UNKNOWN
+    home_exit_drops: u64 = 0u64
+    home_exit_connects: u64 = 0u64
+    home_exit_recommended: bool = false
+    init_ok: bool = false
+}
+
+fn app_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    "$home/Library/Application Support/Bloody Nym"
+}
+
+fn find_vpnc() -> str needs { std.sys.Env, std.sys.Fs } {
+    let env = std.sys.Env.var("BLOODY_NYM_VPNC") ?? ""
+    if env.len() > 0u64 && (std.sys.Fs.exists(env) ?? false) { return env }
+    let cands = Vec.new<str>()
+    cands.push("/Applications/Bloody Nym.app/Contents/Resources/nym-vpnc")
+    cands.push("/usr/local/bin/nym-vpnc")
+    cands.push("/opt/homebrew/bin/nym-vpnc")
+    for c in cands {
+        if std.sys.Fs.exists(c) ?? false { return c.clone() }
+    }
+    ""
+}
+
+fn load_persisted() -> Persisted needs { std.sys.Env, std.sys.Fs } {
+    let path = "${app_dir()}/state.json"
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => { return Persisted {} } }
+    try { std.json.decode<Persisted>(text)? } catch { _ => Persisted {} }
+}
+
+fn save_persisted(p: Persisted) needs { std.sys.Env, std.sys.Fs } {
+    let dir = app_dir()
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => {} }
+    let text = std.json.encode(p)
+    let _ = try { std.sys.write_text("${dir}/state.json", text)? } catch { _ => {} }
+}
+
+fn a1(a: str) -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push(a.clone())
+    v
+}
+
+fn a2(a: str, b: str) -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push(a.clone())
+    v.push(b.clone())
+    v
+}
+
+fn a3(a: str, b: str, c: str) -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push(a.clone())
+    v.push(b.clone())
+    v.push(c.clone())
+    v
+}
+
+fn a2flag(a: str, b: str, flag: str, value: str) -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push(a.clone())
+    v.push(b.clone())
+    v.push(flag.clone())
+    v.push(value.clone())
+    v
+}
+
+fn run_vpnc_ns(bin: str, args: Vec<str>, timeout_ns: u64) -> CmdOut needs { std.sys.Process } {
+    if bin.len() == 0u64 {
+        return CmdOut { ok: false, code: -1i64, stdout: "", stderr: "nym-vpnc binary not found" }
+    }
+    let cmd = std.sys.command(bin)
+    for a in args { std.sys.arg(mut cmd, a) }
+    if timeout_ns > 0u64 { std.sys.timeout(mut cmd, timeout_ns) }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => {
+        return CmdOut { ok: false, code: -1i64, stdout: "", stderr: "nym-vpnc timed out or failed to launch" }
+    } }
+    let code: i64 = -1i64
+    let ok = false
+    match out.status {
+        .Code { code: c } => { code = c.to_i64(); ok = c == 0u8 }
+        _ => { code = -1i64; ok = false }
+    }
+    CmdOut { ok, code, stdout: out.stdout.clone(), stderr: out.stderr.clone() }
+}
+
+fn run_vpnc(bin: str, args: Vec<str>) -> CmdOut needs { std.sys.Process } {
+    run_vpnc_ns(bin, args, 8_000_000_000u64)
+}
+
+fn fetch_gateway_text(bin: str, kind: str, timeout_ns: u64) -> Option<str> needs { std.sys.Process } {
+    let out = run_vpnc_ns(bin, a3("gateway", "list", kind), timeout_ns)
+    if !out.ok { return .None }
+    if out.stdout.len() == 0u64 { return .None }
+    .Some(out.stdout.clone())
+}
+
+fn cache_file(kind: str) -> str needs { std.sys.Env } {
+    "${app_dir()}/gateways_${kind}.txt"
+}
+
+fn load_gateway_cache(kind: str) -> Vec<Gateway> needs { std.sys.Env, std.sys.Fs } {
+    let paths = Vec.new<str>()
+    paths.push(cache_file(kind))
+    let seed = std.sys.Env.var("BLOODY_NYM_SEED_DIR") ?? ""
+    if seed.len() > 0u64 { paths.push("${seed}/seed_${kind}.txt") }
+    paths.push("/Applications/Bloody Nym.app/Contents/Resources/seed_${kind}.txt")
+    for p in paths {
+        let text = try { std.sys.Fs.read_text(p)? } catch { _ => { continue } }
+        if text.len() > 0u64 {
+            let gws = parse_gateways(text)
+            if gws.len() > 0u64 { return gws }
+        }
+    }
+    Vec.new<Gateway>()
+}
+
+fn write_gateway_cache(kind: str, text: str) needs { std.sys.Env, std.sys.Fs } {
+    let dir = app_dir()
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => {} }
+    let _ = try { std.sys.write_text(cache_file(kind), text)? } catch { _ => {} }
+}
+
+fn fetch_gateways(bin: str, kind: str) -> Vec<Gateway> needs { std.sys.Process } {
+    let out = run_vpnc(bin, a3("gateway", "list", kind))
+    if !out.ok { return Vec.new<Gateway>() }
+    parse_gateways(out.stdout)
+}
+
+fn fetch_two_hop_known(bin: str) -> Option<bool> needs { std.sys.Process } {
+    let out = run_vpnc(bin, a2("tunnel", "get"))
+    if !out.ok { return .None }
+    if !out.stdout.contains("Two-hop:") { return .None }
+    .Some(parse_two_hop(out.stdout))
+}
+
+fn fetch_daemon_version(bin: str) -> str needs { std.sys.Process } {
+    let out = run_vpnc(bin, a1("info"))
+    if !out.ok { return "" }
+    for line in out.stdout.lines() {
+        let t = line.trim()
+        if t.starts_with("Version:") {
+            return t.split("Version:")[1].trim().clone()
+        }
+    }
+    ""
+}
+
+fn fetch_status(bin: str) -> StatusInfo needs { std.sys.Process } {
+    let out = run_vpnc(bin, a1("status"))
+    parse_status(out.stdout)
+}
+
+fn cmd_tunnel_two_hop(bin: str, fast: bool) -> CmdOut needs { std.sys.Process } {
+    let v = if fast { "on" } else { "off" }
+    run_vpnc(bin, a2flag("tunnel", "set", "--two-hop", v))
+}
+
+fn cmd_gateway_set(bin: str, entry_id: str, exit_id: str) -> CmdOut needs { std.sys.Process } {
+    let args = Vec.new<str>()
+    args.push("gateway")
+    args.push("set")
+    if entry_id.len() > 0u64 {
+        args.push("--entry-id")
+        args.push(entry_id.clone())
+    }
+    if exit_id.len() > 0u64 {
+        args.push("--exit-id")
+        args.push(exit_id.clone())
+    }
+    if args.len() <= 2u64 {
+        return CmdOut { ok: true, code: 0i64, stdout: "", stderr: "" }
+    }
+    run_vpnc(bin, args)
+}
+
+fn cmd_connect(bin: str) -> CmdOut needs { std.sys.Process } {
+    run_vpnc(bin, a1("connect"))
+}
+
+fn cmd_disconnect(bin: str, wait: bool) -> CmdOut needs { std.sys.Process } {
+    if wait { return run_vpnc(bin, a2("disconnect", "--wait")) }
+    run_vpnc(bin, a1("disconnect"))
+}
+
+fn try_ping_port(ip: str, port: u16) -> i64 needs { std.sys.Net } {
+    let addr = try { std.sys.SocketAddr.parse_ip(ip, port)? } catch { _ => { return PING_FAIL } }
+    let ts = std.os.Timespec { sec: 0i64, nsec: PING_TIMEOUT_NS }
+    let t0 = std.perf.now_ns()
+    let fd = try { std.sys.Net.connect(addr, .Some(ts))? } catch { _ => { return PING_FAIL } }
+    let dt = ((std.perf.now_ns() - t0) / 1_000_000u64).to_i64()
+    std.sys.Net.close_quiet(move fd)
+    dt
+}
+
+fn ping_gateway(g: Gateway) -> i64 needs { std.sys.Net } {
+    let ip = if g.ipv4.len() > 0u64 { g.ipv4.clone() } else { g.ipv6.clone() }
+    if ip.len() == 0u64 { return PING_FAIL }
+    let ports: [u16; 4] = [443u16, 9000u16, 2222u16, 1789u16]
+    for p in ports {
+        let ms = try_ping_port(ip, p)
+        if ms >= 0i64 { return ms }
+    }
+    PING_FAIL
+}
+
+fn ping_gateways(targets: Vec<Gateway>) -> Vec<i64> needs { std.sys.Net, std.tasks.Tasks } {
+    let n = targets.len()
+    if n == 0u64 { return Vec.new<i64>() }
+    std.tasks.for_n_bounded(n, 8u64, { i => ping_gateway(targets[i]) })
+}
+
+fn bump_connect(mut s: State, id: str) {
+    if id.len() == 0u64 { return }
+    let i: u64 = 0u64
+    while i < s.persisted.stats.len() {
+        if s.persisted.stats[i].id == id {
+            s.persisted.stats[i].connects += 1u64
+            return
+        }
+        i += 1u64
+    }
+    s.persisted.stats.push(GatewayStat { id: id.clone(), connects: 1u64, drops: 0u64 })
+}
+
+fn bump_drop(mut s: State, id: str) {
+    if id.len() == 0u64 { return }
+    let i: u64 = 0u64
+    while i < s.persisted.stats.len() {
+        if s.persisted.stats[i].id == id {
+            s.persisted.stats[i].drops += 1u64
+            return
+        }
+        i += 1u64
+    }
+    s.persisted.stats.push(GatewayStat { id: id.clone(), connects: 0u64, drops: 1u64 })
+}
+
+fn record_ping(mut s: State, id: str, ms: i64) {
+    if id.len() == 0u64 { return }
+    let i: u64 = 0u64
+    while i < s.persisted.pings.len() {
+        if s.persisted.pings[i].id == id {
+            s.persisted.pings[i].ms = ms
+            return
+        }
+        i += 1u64
+    }
+    s.persisted.pings.push(PingEntry { id: id.clone(), ms })
+}
+
+fn set_toast(mut s: State, text: str, kind: u64) {
+    s.toast = text.clone()
+    s.toast_kind = kind
+    s.toast_until = s.tick_count + 6u64
+}
+
+fn is_live(conn: u64) -> bool {
+    conn == ST_CONNECTED || conn == ST_CONNECTING || conn == ST_DISCONNECTING
+}
+
+fn rebuild_rows(mut s: State) {
+    let mode = s.persisted.mode
+    if mode == MODE_MIXNET {
+        if s.role == ROLE_ENTRY {
+            s.rows = build_rows(s.raw_entry, s.persisted)
+        } else {
+            s.rows = build_rows(s.raw_exit, s.persisted)
+        }
+    } else {
+        s.rows = build_rows(s.raw_wg, s.persisted)
+    }
+}
+
+fn refresh_visible(mut s: State) {
+    let vis = Vec.new<u64>()
+    let total: u64 = 0u64
+    let q = std.text.lower(s.query.trim())
+    let rec_only = s.persisted.recommended_only
+    let i: u64 = 0u64
+    while i < s.rows.len() {
+        let ok = if rec_only { s.rows[i].recommended } else { true }
+        if ok {
+            let match_q = if q.len() == 0u64 {
+                true
+            } else {
+                std.text.lower(s.rows[i].g.name).contains(q) || std.text.lower(s.rows[i].g.location).contains(q) || std.text.lower(s.rows[i].g.id).contains(q)
+            }
+            if match_q {
+                total += 1u64
+                if vis.len() < MAX_VISIBLE_ROWS {
+                    vis.push(i)
+                }
+            }
+        }
+        i += 1u64
+    }
+    s.visible = vis
+    s.visible_total = total
+}
+
+fn refresh_picks(mut s: State) {
+    let mode = s.persisted.mode
+    let entry_pool = if mode == MODE_MIXNET { build_rows(s.raw_entry, s.persisted) } else { build_rows(s.raw_wg, s.persisted) }
+    let exit_pool = if mode == MODE_MIXNET { build_rows(s.raw_exit, s.persisted) } else { build_rows(s.raw_wg, s.persisted) }
+    let seed = std.perf.now_ns()
+    let preset = s.persisted.preset
+
+    let entry_id = ""
+    let entry_country = ""
+    let entry_set = false
+    if s.persisted.entry_id.len() > 0u64 {
+        let found = find_row_by_id(entry_pool, s.persisted.entry_id)
+        if found is .Some(r) {
+            entry_id = r.g.id.clone()
+            entry_country = r.g.country.clone()
+            s.home_entry_id = r.g.id.clone()
+            s.home_entry_name = r.g.name.clone()
+            s.home_entry_city = r.g.city.clone()
+            s.home_entry_country = r.g.country.clone()
+            s.home_entry_tier = r.g.tier.clone()
+            s.home_entry_uptime = r.g.uptime
+            s.home_entry_score = r.score
+            s.home_entry_ping = r.ping_ms
+            s.home_entry_drops = r.drops
+            s.home_entry_connects = r.connects
+            s.home_entry_recommended = r.recommended
+            entry_set = true
+        }
+    }
+    let entry_avoid = if s.persisted.exit_id.len() > 0u64 && s.persisted.entry_id.len() == 0u64 && s.persisted.mode == MODE_DVPN { s.persisted.exit_id.clone() } else { "" }
+    if !entry_set {
+        let picked = if preset == PRESET_RANDOM {
+            pick_random_row(entry_pool, seed, entry_avoid, "")
+        } else {
+            pick_best_row(entry_pool, entry_avoid, false, "")
+        }
+        if picked is .Some(r) {
+            entry_id = r.g.id.clone()
+            entry_country = r.g.country.clone()
+            s.home_entry_id = r.g.id.clone()
+            s.home_entry_name = r.g.name.clone()
+            s.home_entry_city = r.g.city.clone()
+            s.home_entry_country = r.g.country.clone()
+            s.home_entry_tier = r.g.tier.clone()
+            s.home_entry_uptime = r.g.uptime
+            s.home_entry_score = r.score
+            s.home_entry_ping = r.ping_ms
+            s.home_entry_drops = r.drops
+            s.home_entry_connects = r.connects
+            s.home_entry_recommended = r.recommended
+            entry_set = true
+        }
+    }
+    if s.conn == ST_CONNECTED && s.persisted.entry_id.len() == 0u64 && s.active_entry_id.len() > 0u64 {
+        let found = find_row_by_id(entry_pool, s.active_entry_id)
+        if found is .Some(r) {
+            entry_id = r.g.id.clone()
+            entry_country = r.g.country.clone()
+            s.home_entry_id = r.g.id.clone()
+            s.home_entry_name = r.g.name.clone()
+            s.home_entry_city = r.g.city.clone()
+            s.home_entry_country = r.g.country.clone()
+            s.home_entry_tier = r.g.tier.clone()
+            s.home_entry_uptime = r.g.uptime
+            s.home_entry_score = r.score
+            s.home_entry_ping = r.ping_ms
+            s.home_entry_drops = r.drops
+            s.home_entry_connects = r.connects
+            s.home_entry_recommended = r.recommended
+            entry_set = true
+        }
+    }
+    if !entry_set {
+        s.home_entry_id = ""
+        s.home_entry_name = ""
+        s.home_entry_city = ""
+        s.home_entry_country = ""
+        s.home_entry_tier = ""
+        s.home_entry_uptime = 0u64
+        s.home_entry_score = 0u64
+        s.home_entry_ping = PING_UNKNOWN
+        s.home_entry_drops = 0u64
+        s.home_entry_connects = 0u64
+        s.home_entry_recommended = false
+    }
+
+    let exit_id = ""
+    let exit_set = false
+    if s.persisted.exit_id.len() > 0u64 {
+        let found = find_row_by_id(exit_pool, s.persisted.exit_id)
+        if found is .Some(r) {
+            exit_id = r.g.id.clone()
+            s.home_exit_id = r.g.id.clone()
+            s.home_exit_name = r.g.name.clone()
+            s.home_exit_city = r.g.city.clone()
+            s.home_exit_country = r.g.country.clone()
+            s.home_exit_tier = r.g.tier.clone()
+            s.home_exit_uptime = r.g.uptime
+            s.home_exit_score = r.score
+            s.home_exit_ping = r.ping_ms
+            s.home_exit_drops = r.drops
+            s.home_exit_connects = r.connects
+            s.home_exit_recommended = r.recommended
+            exit_set = true
+        }
+    }
+    if !exit_set {
+        let picked = if preset == PRESET_RANDOM {
+            pick_random_row(exit_pool, seed + 104729u64, entry_id, entry_country)
+        } else {
+            pick_best_row(exit_pool, entry_id, entry_id.len() > 0u64, entry_country)
+        }
+        if picked is .Some(r) {
+            exit_id = r.g.id.clone()
+            s.home_exit_id = r.g.id.clone()
+            s.home_exit_name = r.g.name.clone()
+            s.home_exit_city = r.g.city.clone()
+            s.home_exit_country = r.g.country.clone()
+            s.home_exit_tier = r.g.tier.clone()
+            s.home_exit_uptime = r.g.uptime
+            s.home_exit_score = r.score
+            s.home_exit_ping = r.ping_ms
+            s.home_exit_drops = r.drops
+            s.home_exit_connects = r.connects
+            s.home_exit_recommended = r.recommended
+            exit_set = true
+        }
+    }
+    if s.conn == ST_CONNECTED && s.persisted.exit_id.len() == 0u64 && s.active_exit_id.len() > 0u64 {
+        let found = find_row_by_id(exit_pool, s.active_exit_id)
+        if found is .Some(r) {
+            exit_id = r.g.id.clone()
+            s.home_exit_id = r.g.id.clone()
+            s.home_exit_name = r.g.name.clone()
+            s.home_exit_city = r.g.city.clone()
+            s.home_exit_country = r.g.country.clone()
+            s.home_exit_tier = r.g.tier.clone()
+            s.home_exit_uptime = r.g.uptime
+            s.home_exit_score = r.score
+            s.home_exit_ping = r.ping_ms
+            s.home_exit_drops = r.drops
+            s.home_exit_connects = r.connects
+            s.home_exit_recommended = r.recommended
+            exit_set = true
+        }
+    }
+    if !exit_set {
+        s.home_exit_id = ""
+        s.home_exit_name = ""
+        s.home_exit_city = ""
+        s.home_exit_country = ""
+        s.home_exit_tier = ""
+        s.home_exit_uptime = 0u64
+        s.home_exit_score = 0u64
+        s.home_exit_ping = PING_UNKNOWN
+        s.home_exit_drops = 0u64
+        s.home_exit_connects = 0u64
+        s.home_exit_recommended = false
+    }
+}
+
+fn ping_top(mut s: State, count: u64, announce: bool) needs { std.sys.Net, std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    if s.conn != ST_DISCONNECTED {
+        if announce { set_toast(mut s, "Disconnect to measure direct latency", 1) }
+        return
+    }
+    let n = s.visible.len()
+    if n == 0u64 { return }
+    let limit = if n < count { n } else { count }
+    let targets = Vec.new<Gateway>()
+    let i: u64 = 0u64
+    while i < limit {
+        let ix = s.visible[i]
+        targets.push(clone_gateway(s.rows[ix].g))
+        i += 1u64
+    }
+    if targets.len() == 0u64 { return }
+    let ms = ping_gateways(targets)
+    let j: u64 = 0u64
+    while j < targets.len() {
+        record_ping(mut s, targets[j].id, ms[j])
+        j += 1u64
+    }
+    save_persisted(s.persisted)
+    s.pinged_this_session = true
+    rebuild_rows(mut s)
+    refresh_visible(mut s)
+    refresh_picks(mut s)
+    if announce { set_toast(mut s, "Pinged ${targets.len()} servers", 2) }
+}
+
+fn refresh_status(mut s: State) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if !s.vpnc_ok { return }
+    let info = fetch_status(s.vpnc)
+    let prev = s.conn
+    let next = info.state
+    let old_entry = s.active_entry_id.clone()
+    let old_exit = s.active_exit_id.clone()
+    s.status_raw = info.raw.clone()
+    s.error_text = info.error.clone()
+    if info.entry_id.len() > 0u64 { s.active_entry_id = info.entry_id.clone() }
+    if info.exit_id.len() > 0u64 { s.active_exit_id = info.exit_id.clone() }
+    if next == ST_CONNECTED {
+        let ep = strip_port(info.exit_endpoint)
+        if ep.len() > 0u64 { s.exit_ip = ep } else { s.exit_ip = "" }
+    } else {
+        s.exit_ip = ""
+        s.connected_since = 0u64
+    }
+
+    let changed = false
+    if next == ST_CONNECTED && prev != ST_CONNECTED {
+        if s.disconnect_requested {
+            let _ = cmd_disconnect(s.vpnc, false)
+        } else {
+            let e = if s.active_entry_id.len() > 0u64 { s.active_entry_id.clone() } else if s.pending_entry_id.len() > 0u64 { s.pending_entry_id.clone() } else { s.persisted.entry_id.clone() }
+            let x = if s.active_exit_id.len() > 0u64 { s.active_exit_id.clone() } else if s.pending_exit_id.len() > 0u64 { s.pending_exit_id.clone() } else { s.persisted.exit_id.clone() }
+            bump_connect(mut s, e)
+            bump_connect(mut s, x)
+            s.pending_entry_id = ""
+            s.pending_exit_id = ""
+            s.user_disconnecting = false
+            s.disconnect_requested = false
+            s.connected_since = std.perf.now_ns()
+            changed = true
+        }
+    } else if next == ST_CONNECTED && prev == ST_CONNECTED {
+        if (old_entry.len() > 0u64 && old_entry != s.active_entry_id) || (old_exit.len() > 0u64 && old_exit != s.active_exit_id) {
+            if old_entry.len() > 0u64 { bump_drop(mut s, old_entry) }
+            if old_exit.len() > 0u64 { bump_drop(mut s, old_exit) }
+            if s.active_entry_id.len() > 0u64 { bump_connect(mut s, s.active_entry_id) }
+            if s.active_exit_id.len() > 0u64 { bump_connect(mut s, s.active_exit_id) }
+            changed = true
+            if !s.user_disconnecting { set_toast(mut s, "Failover — previous server penalized", 1) }
+        }
+    } else if next == ST_ERROR && prev == ST_CONNECTING && !s.user_disconnecting {
+        let e = if s.active_entry_id.len() > 0u64 { s.active_entry_id.clone() } else if s.pending_entry_id.len() > 0u64 { s.pending_entry_id.clone() } else { s.persisted.entry_id.clone() }
+        let x = if s.active_exit_id.len() > 0u64 { s.active_exit_id.clone() } else if s.pending_exit_id.len() > 0u64 { s.pending_exit_id.clone() } else { s.persisted.exit_id.clone() }
+        bump_drop(mut s, e)
+        bump_drop(mut s, x)
+        s.pending_entry_id = ""
+        s.pending_exit_id = ""
+        changed = true
+        set_toast(mut s, "Connection failed — server penalized", 1)
+    } else if next != ST_CONNECTED && (prev == ST_CONNECTED || prev == ST_CONNECTING) && (next == ST_DISCONNECTED || next == ST_ERROR) {
+        if !s.user_disconnecting {
+            let e = if old_entry.len() > 0u64 { old_entry } else if s.pending_entry_id.len() > 0u64 { s.pending_entry_id.clone() } else { s.persisted.entry_id.clone() }
+            let x = if old_exit.len() > 0u64 { old_exit } else if s.pending_exit_id.len() > 0u64 { s.pending_exit_id.clone() } else { s.persisted.exit_id.clone() }
+            bump_drop(mut s, e)
+            bump_drop(mut s, x)
+            changed = true
+            set_toast(mut s, "Connection dropped — server penalized", 1)
+        }
+    }
+
+    if next == ST_DISCONNECTED || next == ST_ERROR {
+        s.user_disconnecting = false
+        s.disconnect_requested = false
+        if next == ST_DISCONNECTED || next == ST_ERROR {
+            s.pending_entry_id = ""
+            s.pending_exit_id = ""
+        }
+    }
+    if next == ST_DISCONNECTED {
+        s.connected_since = 0u64
+    }
+    s.conn = next
+
+    if changed {
+        save_persisted(s.persisted)
+        rebuild_rows(mut s)
+        refresh_visible(mut s)
+        refresh_picks(mut s)
+    }
+}
+
+fn apply_gateway_config(mut s: State) -> bool needs { std.sys.Process } {
+    let fast = s.persisted.mode == MODE_DVPN
+    let out_m = cmd_tunnel_two_hop(s.vpnc, fast)
+    if !out_m.ok {
+        set_toast(mut s, "Tunnel mode failed: ${out_m.stderr.trim().clone()}", 1)
+        return false
+    }
+    if s.home_entry_id.len() == 0u64 || s.home_exit_id.len() == 0u64 {
+        set_toast(mut s, "No suitable server available", 1)
+        return false
+    }
+    if s.persisted.mode == MODE_DVPN && s.home_entry_id == s.home_exit_id {
+        set_toast(mut s, "Entry and exit must be different servers", 1)
+        return false
+    }
+    let out_g = cmd_gateway_set(s.vpnc, s.home_entry_id, s.home_exit_id)
+    if !out_g.ok {
+        set_toast(mut s, "Server selection failed: ${out_g.stderr.trim().clone()}", 1)
+        return false
+    }
+    true
+}
+
+fn do_connect(mut s: State) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if !s.vpnc_ok {
+        set_toast(mut s, "nym-vpnc not found — install it first", 1)
+        return
+    }
+    if s.conn == ST_CONNECTED || s.conn == ST_CONNECTING || s.conn == ST_DISCONNECTING {
+        return
+    }
+    if s.persisted.preset == PRESET_RANDOM {
+        refresh_picks(mut s)
+    }
+    if s.home_entry_id.len() == 0u64 || s.home_exit_id.len() == 0u64 {
+        refresh_picks(mut s)
+    }
+    if s.home_entry_id.len() == 0u64 || s.home_exit_id.len() == 0u64 {
+        set_toast(mut s, "No servers loaded — check the daemon", 1)
+        return
+    }
+    if !apply_gateway_config(mut s) { return }
+    let out = cmd_connect(s.vpnc)
+    if !out.ok {
+        set_toast(mut s, "Connect failed: ${out.stderr.trim().clone()}", 1)
+        return
+    }
+    s.user_disconnecting = false
+    s.disconnect_requested = false
+    s.pending_entry_id = s.home_entry_id.clone()
+    s.pending_exit_id = s.home_exit_id.clone()
+    s.active_entry_id = s.home_entry_id.clone()
+    s.active_exit_id = s.home_exit_id.clone()
+    s.conn = ST_CONNECTING
+    s.connected_since = 0u64
+    refresh_status(mut s)
+}
+
+fn do_disconnect_request(mut s: State) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if s.conn != ST_CONNECTED && s.conn != ST_CONNECTING {
+        return
+    }
+    s.user_disconnecting = true
+    s.disconnect_requested = true
+    let out = cmd_disconnect(s.vpnc, false)
+    if !out.ok {
+        set_toast(mut s, "Disconnect failed: ${out.stderr.trim().clone()}", 1)
+        s.user_disconnecting = false
+        s.disconnect_requested = false
+        return
+    }
+    refresh_status(mut s)
+}
+
+fn disconnect_now(mut s: State) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    s.user_disconnecting = true
+    s.disconnect_requested = true
+    let _ = cmd_disconnect(s.vpnc, true)
+    refresh_status(mut s)
+    if s.conn != ST_DISCONNECTED && s.conn != ST_ERROR {
+        refresh_status(mut s)
+    }
+    s.user_disconnecting = false
+    s.disconnect_requested = false
+}
+
+fn switch_mode(mut s: State, mode: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if mode == s.persisted.mode { return }
+    let was_live = is_live(s.conn)
+    if was_live { disconnect_now(mut s) }
+    s.persisted.mode = mode
+    s.persisted.preset = if mode == MODE_MIXNET { PRESET_ANONYMOUS } else { PRESET_FASTEST }
+    s.persisted.entry_id = ""
+    s.persisted.exit_id = ""
+    s.pinged_this_session = false
+    save_persisted(s.persisted)
+    let fast = mode == MODE_DVPN
+    let _ = cmd_tunnel_two_hop(s.vpnc, fast)
+    rebuild_rows(mut s)
+    refresh_visible(mut s)
+    refresh_picks(mut s)
+    s.screen = SCREEN_HOME
+    set_toast(mut s, "Mode: ${mode_title(mode)}", 0)
+    if was_live { do_connect(mut s) }
+}
+
+fn apply_preset(mut s: State, preset: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if preset < 1u64 || preset > 4u64 { return }
+    let new_mode = if preset == PRESET_ANONYMOUS { MODE_MIXNET } else { MODE_DVPN }
+    let was_live = is_live(s.conn)
+    if was_live { disconnect_now(mut s) }
+    s.persisted.preset = preset
+    s.persisted.mode = new_mode
+    s.persisted.entry_id = ""
+    s.persisted.exit_id = ""
+    s.pinged_this_session = false
+    save_persisted(s.persisted)
+    let fast = new_mode == MODE_DVPN
+    let _ = cmd_tunnel_two_hop(s.vpnc, fast)
+    rebuild_rows(mut s)
+    refresh_visible(mut s)
+    refresh_picks(mut s)
+    s.screen = SCREEN_HOME
+    set_toast(mut s, "Profile: ${preset_title(preset)}", 2)
+    if was_live { do_connect(mut s) }
+}
+
+fn open_servers(mut s: State, role: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    s.role = role
+    s.screen = SCREEN_SERVERS
+    s.query = ""
+    rebuild_rows(mut s)
+    refresh_visible(mut s)
+    if s.conn == ST_DISCONNECTED && s.persisted.auto_ping && !s.pinged_this_session {
+        ping_top(mut s, 12u64, false)
+    }
+}
+
+fn set_role(mut s: State, role: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    if role == s.role { return }
+    s.role = role
+    rebuild_rows(mut s)
+    refresh_visible(mut s)
+    if s.conn == ST_DISCONNECTED && s.persisted.auto_ping && !s.pinged_this_session {
+        ping_top(mut s, 12u64, false)
+    }
+}
+
+fn choose_row(mut s: State, ix: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if ix >= s.rows.len() { return }
+    let rid = s.rows[ix].g.id.clone()
+    let rname = s.rows[ix].g.name.clone()
+    let role = s.role
+    if role == ROLE_ENTRY { s.persisted.entry_id = rid } else { s.persisted.exit_id = rid }
+    if s.persisted.mode == MODE_DVPN && s.persisted.entry_id.len() > 0u64 && s.persisted.entry_id == s.persisted.exit_id {
+        if role == ROLE_ENTRY { s.persisted.exit_id = "" } else { s.persisted.entry_id = "" }
+    }
+    s.persisted.preset = PRESET_CUSTOM
+    save_persisted(s.persisted)
+    let was_live = is_live(s.conn)
+    if was_live { disconnect_now(mut s) }
+    refresh_picks(mut s)
+    let _ = apply_gateway_config(mut s)
+    if was_live && s.conn != ST_CONNECTED {
+        do_connect(mut s)
+    }
+    s.screen = SCREEN_HOME
+    set_toast(mut s, "${role_title(role)} set to ${rname}", 2)
+}
+
+fn choose_auto(mut s: State) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let role = s.role
+    if role == ROLE_ENTRY { s.persisted.entry_id = "" } else { s.persisted.exit_id = "" }
+    s.persisted.preset = PRESET_CUSTOM
+    save_persisted(s.persisted)
+    let was_live = is_live(s.conn)
+    if was_live { disconnect_now(mut s) }
+    refresh_picks(mut s)
+    let _ = apply_gateway_config(mut s)
+    if was_live && s.conn != ST_CONNECTED {
+        do_connect(mut s)
+    }
+    s.screen = SCREEN_HOME
+    set_toast(mut s, "Auto: best Bloody-score ${role_title(role)}", 2)
+}
+
+fn reset_stats(mut s: State) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    s.persisted.stats.clear()
+    s.persisted.pings.clear()
+    s.pinged_this_session = false
+    save_persisted(s.persisted)
+    rebuild_rows(mut s)
+    refresh_visible(mut s)
+    refresh_picks(mut s)
+    set_toast(mut s, "Reliability history cleared", 2)
+}
+
+fn reload_data(mut s: State) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    if s.vpnc.len() == 0u64 {
+        s.vpnc = find_vpnc()
+        s.vpnc_ok = s.vpnc.len() > 0u64
+    }
+    if s.vpnc_ok {
+        s.daemon_version = fetch_daemon_version(s.vpnc)
+        let ok_count = 0u64
+        let t_wg = fetch_gateway_text(s.vpnc, "wg", 6_000_000_000u64)
+        if t_wg is .Some(txt) {
+            write_gateway_cache("wg", txt)
+            let gws = parse_gateways(txt)
+            if gws.len() > 0u64 { s.raw_wg = gws; ok_count += 1u64 }
+        }
+        let t_entry = fetch_gateway_text(s.vpnc, "mixnet-entry", 6_000_000_000u64)
+        if t_entry is .Some(txt) {
+            write_gateway_cache("mixnet-entry", txt)
+            let gws = parse_gateways(txt)
+            if gws.len() > 0u64 { s.raw_entry = gws; ok_count += 1u64 }
+        }
+        let t_exit = fetch_gateway_text(s.vpnc, "mixnet-exit", 6_000_000_000u64)
+        if t_exit is .Some(txt) {
+            write_gateway_cache("mixnet-exit", txt)
+            let gws = parse_gateways(txt)
+            if gws.len() > 0u64 { s.raw_exit = gws; ok_count += 1u64 }
+        }
+        if ok_count == 0u64 {
+            set_toast(mut s, "Daemon busy — keeping cached servers", 1)
+        } else {
+            s.vpnc_ok = s.raw_wg.len() > 0u64
+            s.error_text = ""
+            set_toast(mut s, "Server directory refreshed", 2)
+        }
+    }
+    s.pinged_this_session = false
+    refresh_status(mut s)
+    rebuild_rows(mut s)
+    refresh_visible(mut s)
+    refresh_picks(mut s)
+}
+
+fn handle_tick(mut s: State) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    s.tick_count += 1u64
+    if s.toast.len() > 0u64 && s.tick_count >= s.toast_until {
+        s.toast = ""
+    }
+    if !s.vpnc_ok { return }
+    let poll = s.conn == ST_CONNECTING || s.conn == ST_DISCONNECTING || (s.tick_count % 2u64 == 0u64)
+    if poll {
+        refresh_status(mut s)
+    }
+}
+
+fn apply_message(mut s: State, move msg: Msg) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    match move msg {
+        .Quit => { return true }
+        .Tick => { handle_tick(mut s) }
+        .Connect => { do_connect(mut s) }
+        .Disconnect => { do_disconnect_request(mut s) }
+        .CancelConnect => { do_disconnect_request(mut s) }
+        .ToggleExpanded => { s.expanded = !s.expanded }
+        .SetMode { mode } => { switch_mode(mut s, mode) }
+        .OpenServers { role } => { open_servers(mut s, role) }
+        .SetRole { role } => { set_role(mut s, role) }
+        .CloseScreen => { s.screen = SCREEN_HOME; s.query = "" }
+        .ChooseRow { ix } => { choose_row(mut s, ix) }
+        .ChooseAuto => { choose_auto(mut s) }
+        .PingTop => { ping_top(mut s, 12u64, true) }
+        .ToggleRecommended => {
+            s.persisted.recommended_only = !s.persisted.recommended_only
+            save_persisted(s.persisted)
+            refresh_visible(mut s)
+        }
+        .ToggleAutoPing => {
+            s.persisted.auto_ping = !s.persisted.auto_ping
+            save_persisted(s.persisted)
+        }
+        .OpenSettings => { s.screen = SCREEN_SETTINGS }
+        .OpenProfiles => { s.screen = SCREEN_PROFILES }
+        .ApplyPreset { id } => { apply_preset(mut s, id) }
+        .ResetStats => { reset_stats(mut s) }
+        .ReloadData => { reload_data(mut s) }
+        .SetQuery { text } => { s.query = text; refresh_visible(mut s) }
+    }
+    false
+}
+
+fn init_state() -> State needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    let s = State {}
+    s.vpnc = find_vpnc()
+    s.vpnc_ok = s.vpnc.len() > 0u64
+    s.persisted = load_persisted()
+    if s.vpnc_ok {
+        s.daemon_version = fetch_daemon_version(s.vpnc)
+        s.raw_wg = load_gateway_cache("wg")
+        s.raw_entry = load_gateway_cache("mixnet-entry")
+        s.raw_exit = load_gateway_cache("mixnet-exit")
+        if s.raw_wg.len() == 0u64 {
+            let t = fetch_gateway_text(s.vpnc, "wg", 4_000_000_000u64)
+            if t is .Some(txt) {
+                write_gateway_cache("wg", txt)
+                s.raw_wg = parse_gateways(txt)
+            }
+        }
+        if s.raw_entry.len() == 0u64 {
+            let t = fetch_gateway_text(s.vpnc, "mixnet-entry", 4_000_000_000u64)
+            if t is .Some(txt) {
+                write_gateway_cache("mixnet-entry", txt)
+                s.raw_entry = parse_gateways(txt)
+            }
+        }
+        if s.raw_exit.len() == 0u64 {
+            let t = fetch_gateway_text(s.vpnc, "mixnet-exit", 4_000_000_000u64)
+            if t is .Some(txt) {
+                write_gateway_cache("mixnet-exit", txt)
+                s.raw_exit = parse_gateways(txt)
+            }
+        }
+        if s.raw_wg.len() == 0u64 {
+            s.vpnc_ok = false
+            s.error_text = "Gateway directory unavailable — the daemon may be refreshing. Open Settings and Reload."
+        } else {
+            let two = fetch_two_hop_known(s.vpnc)
+            if two is .Some(v) {
+                s.persisted.mode = if v { MODE_DVPN } else { MODE_MIXNET }
+            }
+        }
+    }
+    if !s.vpnc_ok && s.error_text.len() == 0u64 {
+        s.error_text = "nym-vpnc not found. Install the official nym-vpnc 2026.18.0 package."
+    }
+    rebuild_rows(mut s)
+    refresh_visible(mut s)
+    refresh_picks(mut s)
+    if s.vpnc_ok {
+        refresh_status(mut s)
+        rebuild_rows(mut s)
+        refresh_visible(mut s)
+        refresh_picks(mut s)
+        if s.conn == ST_DISCONNECTED && s.persisted.auto_ping {
+            ping_top(mut s, 10u64, false)
+        }
+    }
+    s.init_ok = true
+    s
+}
